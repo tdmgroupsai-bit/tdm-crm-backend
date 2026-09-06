@@ -1,0 +1,17 @@
+import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { PrismaModule } from './prisma/prisma.module';
+import { UserIntegrationModule } from './modules/user-integration/user-integration.module';
+import { LeadIngestionModule } from './modules/lead-ingestion/lead-ingestion.module';
+import { EmployeeManagementModule } from './modules/employee-management/employee-management.module';
+
+@Module({
+  imports: [
+    ConfigModule.forRoot({ isGlobal: true, envFilePath: '.env' }),
+    PrismaModule,
+    UserIntegrationModule,
+    LeadIngestionModule,
+    EmployeeManagementModule,
+  ],
+})
+export class AppModule {}

@@ -1,0 +1,165 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  SUPER_ADMIN
+  ADMIN
+  MANAGER
+  PRESALES
+  POSTSALES
+  AGENT
+}
+
+enum LeadSource {
+  MANUAL
+  NINETYNINE_ACRES
+  HOUSING_COM
+  NOBROKER
+}
+
+enum LeadStatus {
+  NEW
+  ASSIGNED
+  IN_PROGRESS
+  CONVERTED
+  LOST
+}
+
+enum LeadActivityType {
+  CREATED
+  STATUS_UPDATED
+  ASSIGNED
+  REASSIGNED
+  NOTE_ADDED
+}
+
+model Organization {
+  id                  String               @id @default(uuid())
+  name                String
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+
+  users               User[]
+  leads               Lead[]
+  platformCredentials PlatformCredential[]
+
+  @@map("organizations")
+}
+
+model User {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  email          String
+  passwordHash   String
+  firstName      String
+  lastName       String
+  role           UserRole
+  isActive       Boolean      @default(true)
+
+  createdById    String?
+  createdBy      User?        @relation("UserCreatedBy", fields: [createdById], references: [id])
+  createdUsers   User[]       @relation("UserCreatedBy")
+
+  managerId      String?
+  manager        User?        @relation("UserManager", fields: [managerId], references: [id])
+  directReports  User[]       @relation("UserManager")
+
+  refreshTokens  RefreshToken[]
+  assignedLeads  Lead[]         @relation("LeadAssignee")
+  activityLogs   LeadActivityLog[] @relation("ActivityPerformedBy")
+
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@unique([organizationId, email])
+  @@index([organizationId, role])
+  @@index([managerId])
+  @@map("users")
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  tokenHash String
+  expiresAt DateTime
+  revoked   Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+model PlatformCredential {
+  id                String       @id @default(uuid())
+  organizationId    String
+  organization      Organization @relation(fields: [organizationId], references: [id])
+
+  platform          LeadSource
+  encryptedEmail    String
+  encryptedPassword String
+  apiKey            String?
+
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+
+  @@unique([organizationId, platform])
+  @@map("platform_credentials")
+}
+
+model Lead {
+  id               String       @id @default(uuid())
+  organizationId   String
+  organization     Organization @relation(fields: [organizationId], references: [id])
+
+  source           LeadSource
+  sourceLeadId     String?
+
+  fullName         String
+  phone            String
+  email            String?
+  propertyInterest String?
+  rawPayload       Json?
+
+  status           LeadStatus   @default(NEW)
+
+  assignedToId     String?
+  assignedTo       User?        @relation("LeadAssignee", fields: [assignedToId], references: [id])
+
+  activityLogs     LeadActivityLog[]
+
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  @@unique([source, sourceLeadId])
+  @@index([organizationId, status])
+  @@index([assignedToId, status])
+  @@map("leads")
+}
+
+model LeadActivityLog {
+  id            String           @id @default(uuid())
+  leadId        String
+  lead          Lead             @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  type          LeadActivityType
+  description   String
+
+  performedById String?
+  performedBy   User?            @relation("ActivityPerformedBy", fields: [performedById], references: [id])
+
+  metadata      Json?
+  createdAt     DateTime         @default(now())
+
+  @@index([leadId])
+  @@map("lead_activity_logs")
+}
