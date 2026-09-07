@@ -39,6 +39,14 @@ enum LeadActivityType {
   NOTE_ADDED
 }
 
+enum UserAuditAction {
+  ADMIN_CREATED
+  ADMIN_DELETED
+  ADMIN_DEACTIVATED
+  ADMIN_REACTIVATED
+  PASSWORD_RESET
+}
+
 model Organization {
   id                  String               @id @default(uuid())
   name                String
@@ -64,6 +72,9 @@ model User {
   role           UserRole
   isActive       Boolean      @default(true)
 
+  isDeleted      Boolean      @default(false)
+  deletedAt      DateTime?
+
   createdById    String?
   createdBy      User?        @relation("UserCreatedBy", fields: [createdById], references: [id])
   createdUsers   User[]       @relation("UserCreatedBy")
@@ -76,13 +87,38 @@ model User {
   assignedLeads  Lead[]         @relation("LeadAssignee")
   activityLogs   LeadActivityLog[] @relation("ActivityPerformedBy")
 
+  auditLogsPerformed UserAuditLog[] @relation("AuditPerformedBy")
+  auditLogsAsTarget  UserAuditLog[] @relation("AuditTargetUser")
+
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
 
   @@unique([organizationId, email])
   @@index([organizationId, role])
   @@index([managerId])
+  @@index([organizationId, isDeleted])
   @@map("users")
+}
+
+model UserAuditLog {
+  id            String          @id @default(uuid())
+
+  action        UserAuditAction
+
+  performedById String
+  performedBy   User            @relation("AuditPerformedBy", fields: [performedById], references: [id])
+
+  targetUserId  String
+  targetUser    User            @relation("AuditTargetUser", fields: [targetUserId], references: [id])
+
+  reason        String?
+  metadata      Json?
+
+  createdAt     DateTime        @default(now())
+
+  @@index([performedById])
+  @@index([targetUserId])
+  @@map("user_audit_logs")
 }
 
 model RefreshToken {

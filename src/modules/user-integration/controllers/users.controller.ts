@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
@@ -7,6 +7,7 @@ import { Roles } from '../../../common/decorators/roles.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { UsersService } from '../services/users.service';
 import { CreateUserDto } from '../dto/create-user.dto';
+import { DeleteUserDto } from '../dto/delete-user.dto';
 
 @ApiTags('users')
 @ApiBearerAuth('access-token')
@@ -40,5 +41,16 @@ export class UsersController {
   @ApiOperation({ summary: 'Deactivate a user account' })
   deactivate(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
     return this.usersService.deactivate(actor, id);
+  }
+
+  @Delete(':id')
+  @Roles(UserRole.SUPER_ADMIN)
+  @ApiOperation({ summary: 'Soft-delete an Admin account (Super Admin only)' })
+  deleteAdmin(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() dto: DeleteUserDto,
+  ) {
+    return this.usersService.deleteAdmin(actor, id, dto);
   }
 }

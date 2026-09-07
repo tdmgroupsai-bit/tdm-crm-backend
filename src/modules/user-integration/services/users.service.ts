@@ -10,6 +10,8 @@ import { User, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { CreateUserDto } from '../dto/create-user.dto';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import { DeleteUserDto } from '../dto/delete-user.dto';
+
 
 const SALT_ROUNDS = 12;
 
@@ -118,4 +120,51 @@ export class UsersService {
 
     return this.sanitize(updated);
   }
+
+ async deleteAdmin(actor: AuthenticatedUser, id: string, dto: DeleteUserDto) {
+  // Only Super Admins reach here (enforced by @Roles at the route),
+  // but re-check in the service too — never trust the guard alone for a destructive op.
+  if (actor.role !== UserRole.SUPER_ADMIN) {
+    throw new ForbiddenException('Only a Super Admin can delete an Admin account');
+  }
+
+  const target = await this.prisma.user.findUnique({ where: { id } });
+
+  if (!target || target.isDeleted) {
+    throw new NotFoundException('User not found');
+  }
+
+  // Enforce role hierarchy: this endpoint only deletes Admins, not other Super Admins or Managers
+  if (target.role !== UserRole.ADMIN) {
+    throw new ForbiddenException('This endpoint can only delete accounts with the Admin role');
+  }
+
+  // Enforce org scoping — a Super Admin should only delete Admins within their own organization
+  if (target.organizationId !== actor.organizationId) {
+    throw new ForbiddenException('Cannot delete an Admin outside your organization');
+  }
+
+  // Prevent a Super Admin from deleting themself via this route
+  if (target.id === actor.userId) {
+    throw new ForbiddenException('Cannot delete your own account via this endpoint');
+  }
+
+  await this.prisma.$transaction([
+    this.prisma.user.update({
+      where: { id },
+      data: { isDeleted: true, deletedAt: new Date(), isActive: false },
+    }),
+    this.prisma.userAuditLog.create({
+      data: {
+        action: 'ADMIN_DELETED',
+        performedById: actor.userId,
+        targetUserId: id,
+        reason: dto.reason,
+      },
+    }),
+  ]);
+
+  return { message: 'Admin account deleted successfully', id };
+}
+
 }
