@@ -3,7 +3,7 @@ import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { ConfigService } from '@nestjs/config';
 import { UserRole } from '@prisma/client';
-import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
 
 interface AccessTokenPayload {
   sub: string;

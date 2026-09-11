@@ -8,7 +8,7 @@ import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 import { User, UserRole } from '@prisma/client';
-import { PrismaService } from '../../../prisma/prisma.service';
+import { PrismaService } from '../../../../prisma/prisma.service';
 import { LoginDto } from '../dto/login.dto';
 import { RefreshTokenDto } from '../dto/refresh-token.dto';
 
@@ -76,6 +76,7 @@ export class AuthService {
   }
 
   async login(dto: LoginDto): Promise<TokenPair & { user: Partial<User> }> {
+    console.log('Login attempt for email:-------------------------------------', dto.email); // add this
     const user = await this.prisma.user.findFirst({
       where: { email: dto.email.toLowerCase(), isActive: true },
     });

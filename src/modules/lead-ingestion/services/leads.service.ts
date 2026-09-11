@@ -5,12 +5,19 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Lead, LeadActivityType, LeadSource, LeadStatus, UserRole } from '@prisma/client';
+import { Lead, LeadActivityType, LeadSource, LeadStatus, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { CreateLeadManualDto } from '../dto/create-lead-manual.dto';
 import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { LeadAllocationService } from './lead-allocation.service';
+import { LeadQueryDto } from '../dto/lead-querry-dto';
+
+const SELF_SCOPED_ROLES: UserRole[] = [
+  UserRole.AGENT,
+  UserRole.PRESALES,
+  UserRole.POSTSALES,
+];
 
 @Injectable()
 export class LeadsService {
@@ -146,17 +153,38 @@ export class LeadsService {
     return updated;
   }
 
-  async findAll(actor: AuthenticatedUser, status?: LeadStatus): Promise<Lead[]> {
-    return this.prisma.lead.findMany({
-      where: {
-        organizationId: actor.organizationId,
-        ...(status ? { status } : {}),
-        ...(actor.role === UserRole.AGENT || actor.role === UserRole.PRESALES || actor.role === UserRole.POSTSALES
-          ? { assignedToId: actor.userId }
-          : {}),
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+  async findAll(actor: AuthenticatedUser, query: LeadQueryDto) {
+    const where: Prisma.LeadWhereInput = {
+      organizationId: actor.organizationId,
+    };
+
+    if (SELF_SCOPED_ROLES.includes(actor.role)) {
+      where.assignedToId = actor.userId;
+    }
+
+    if (query.source) where.source = query.source;
+    if (query.status) where.status = query.status;
+    if (query.fromDate || query.toDate) {
+      where.createdAt = {
+        ...(query.fromDate ? { gte: new Date(query.fromDate) } : {}),
+        ...(query.toDate ? { lte: new Date(query.toDate) } : {}),
+      };
+    }
+
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 25;
+
+    const [items, total] = await Promise.all([
+      this.prisma.lead.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+      }),
+      this.prisma.lead.count({ where }),
+    ]);
+
+    return { items, total, page, pageSize };
   }
 
   async findOne(actor: AuthenticatedUser, id: string): Promise<Lead> {

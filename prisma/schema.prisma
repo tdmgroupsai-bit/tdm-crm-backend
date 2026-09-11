@@ -16,11 +16,72 @@ enum UserRole {
   AGENT
 }
 
+enum PlotSizeUnit {
+  SQFT
+  SQYD
+  ACRE
+  HECTARE
+}
+
 enum LeadSource {
   MANUAL
+
   NINETYNINE_ACRES
+  MAGIC_BRICKS
   HOUSING_COM
   NOBROKER
+  SQUARE_YARDS
+  PROP_TIGER
+  REAL_ESTATE_INDIA
+  MAKAAN
+  COMMON_FLOOR
+  OLX
+  HOME_ONLINE
+
+  TATA_HOUSING
+
+  FACEBOOK
+  INSTAGRAM
+  META_LEAD_ADS
+  META_CLICK_TO_WHATSAPP
+
+  GOOGLE_ADS
+  GOOGLE_SEARCH
+  GOOGLE_BUSINESS_PROFILE
+  YOUTUBE_ADS
+
+  WEBSITE
+  WHATSAPP
+  PHONE_CALL
+  WALK_IN
+
+  CHANNEL_PARTNER
+  BROKER
+  PROPERTY_CONSULTANT
+
+  REFERRAL
+  CUSTOMER_REFERRAL
+  EMPLOYEE_REFERRAL
+
+  PROPERTY_EXHIBITION
+  PROPERTY_EXPO
+  OPEN_HOUSE
+  INVESTOR_MEET
+
+  NEWSPAPER
+  MAGAZINE
+  HOARDING
+  BILLBOARD
+  RADIO
+  TELEVISION
+
+  SMS_CAMPAIGN
+  EMAIL_CAMPAIGN
+
+  COLD_CALLING
+  EXISTING_DATABASE
+
+  OTHER
 }
 
 enum LeadStatus {
@@ -47,17 +108,77 @@ enum UserAuditAction {
   PASSWORD_RESET
 }
 
-model Organization {
-  id                  String               @id @default(uuid())
-  name                String
-  createdAt           DateTime             @default(now())
-  updatedAt           DateTime             @updatedAt
+enum OrganizationStatus {
+  ACTIVE
+  SUSPENDED
+  ARCHIVED
+}
 
-  users               User[]
-  leads               Lead[]
-  platformCredentials PlatformCredential[]
+enum SubscriptionPlan {
+  TRIAL
+  BASIC
+  PRO
+  ENTERPRISE
+}
+
+enum OrganizationAuditAction {
+  ORG_CREATED
+  ORG_UPDATED
+  ORG_SUSPENDED
+  ORG_REACTIVATED
+  ORG_ARCHIVED
+}
+
+model Organization {
+  id   String @id @default(uuid())
+  name String
+  slug String @unique
+
+  contactEmail String
+  contactPhone String?
+  address      String?
+  gstNumber    String?
+
+  status           OrganizationStatus @default(ACTIVE)
+  plan             SubscriptionPlan   @default(TRIAL)
+  maxUsers         Int?
+  maxLeadsPerMonth Int?
+  suspendedAt      DateTime?
+  suspendedReason  String?
+
+  isDemo Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users                User[]
+  leads                Lead[]
+  projects             Project[]
+  platformIntegrations PlatformIntegration[]
+  auditLogs            OrganizationAuditLog[]
 
   @@map("organizations")
+}
+
+model OrganizationAuditLog {
+  id String @id @default(uuid())
+
+  action OrganizationAuditAction
+
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  performedById String
+  performedBy   User   @relation("OrgAuditPerformedBy", fields: [performedById], references: [id])
+
+  reason   String?
+  metadata Json?
+
+  createdAt DateTime @default(now())
+
+  @@index([organizationId])
+  @@index([performedById])
+  @@map("organization_audit_logs")
 }
 
 model User {
@@ -65,33 +186,38 @@ model User {
   organizationId String
   organization   Organization @relation(fields: [organizationId], references: [id])
 
-  email          String
-  passwordHash   String
-  firstName      String
-  lastName       String
-  role           UserRole
-  isActive       Boolean      @default(true)
+  email        String
+  passwordHash String
+  firstName    String
+  lastName     String
+  role         UserRole
+  isActive     Boolean  @default(true)
 
-  isDeleted      Boolean      @default(false)
-  deletedAt      DateTime?
+  isDeleted Boolean   @default(false)
+  deletedAt DateTime?
 
-  createdById    String?
-  createdBy      User?        @relation("UserCreatedBy", fields: [createdById], references: [id])
-  createdUsers   User[]       @relation("UserCreatedBy")
+  createdById  String?
+  createdBy    User?   @relation("UserCreatedBy", fields: [createdById], references: [id])
+  createdUsers User[]  @relation("UserCreatedBy")
 
-  managerId      String?
-  manager        User?        @relation("UserManager", fields: [managerId], references: [id])
-  directReports  User[]       @relation("UserManager")
+  managerId     String?
+  manager       User?   @relation("UserManager", fields: [managerId], references: [id])
+  directReports User[]  @relation("UserManager")
 
-  refreshTokens  RefreshToken[]
-  assignedLeads  Lead[]         @relation("LeadAssignee")
-  activityLogs   LeadActivityLog[] @relation("ActivityPerformedBy")
+  refreshTokens RefreshToken[]
+  assignedLeads Lead[]            @relation("LeadAssignee")
+  activityLogs  LeadActivityLog[] @relation("ActivityPerformedBy")
 
-  auditLogsPerformed UserAuditLog[] @relation("AuditPerformedBy")
-  auditLogsAsTarget  UserAuditLog[] @relation("AuditTargetUser")
+  auditLogsPerformed    UserAuditLog[]         @relation("AuditPerformedBy")
+  auditLogsAsTarget     UserAuditLog[]         @relation("AuditTargetUser")
+  orgAuditLogsPerformed OrganizationAuditLog[] @relation("OrgAuditPerformedBy")
 
-  createdAt      DateTime     @default(now())
-  updatedAt      DateTime     @updatedAt
+  // Many-to-many with Project via explicit join table
+  projectAssignments     ProjectManager[] @relation("ProjectAssignments")
+  projectAssignmentsMade ProjectManager[] @relation("ProjectAssignedBy")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   @@unique([organizationId, email])
   @@index([organizationId, role])
@@ -101,20 +227,20 @@ model User {
 }
 
 model UserAuditLog {
-  id            String          @id @default(uuid())
+  id String @id @default(uuid())
 
-  action        UserAuditAction
+  action UserAuditAction
 
   performedById String
-  performedBy   User            @relation("AuditPerformedBy", fields: [performedById], references: [id])
+  performedBy   User   @relation("AuditPerformedBy", fields: [performedById], references: [id])
 
-  targetUserId  String
-  targetUser    User            @relation("AuditTargetUser", fields: [targetUserId], references: [id])
+  targetUserId String
+  targetUser   User   @relation("AuditTargetUser", fields: [targetUserId], references: [id])
 
-  reason        String?
-  metadata      Json?
+  reason   String?
+  metadata Json?
 
-  createdAt     DateTime        @default(now())
+  createdAt DateTime @default(now())
 
   @@index([performedById])
   @@index([targetUserId])
@@ -122,9 +248,9 @@ model UserAuditLog {
 }
 
 model RefreshToken {
-  id        String   @id @default(uuid())
-  userId    String
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id     String @id @default(uuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   tokenHash String
   expiresAt DateTime
@@ -135,46 +261,83 @@ model RefreshToken {
   @@map("refresh_tokens")
 }
 
-model PlatformCredential {
-  id                String       @id @default(uuid())
-  organizationId    String
-  organization      Organization @relation(fields: [organizationId], references: [id])
+// Replaces PlatformCredential. Built for the webhook-receive flow:
+// we generate a token + secret, hand them to the platform's RM, and
+// leads get POSTed to us — instead of us logging into the platform.
+model PlatformIntegration {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
 
-  platform          LeadSource
-  encryptedEmail    String
-  encryptedPassword String
-  apiKey            String?
+  platform LeadSource
 
-  createdAt         DateTime     @default(now())
-  updatedAt         DateTime     @updatedAt
+  // Forms the receiving URL: /api/webhooks/leads/{webhookToken}
+  webhookToken String @unique @default(uuid())
+
+  // Optional shared secret for platforms that support signing/verifying
+  // requests (sent as a header). Not every platform will support this,
+  // so treat verification as best-effort, not mandatory.
+  webhookSecret String @default(uuid())
+
+  // RM contact — optional, filled in whenever it's actually known
+  rmName  String?
+  rmEmail String?
+  rmPhone String?
+
+  isActive       Boolean   @default(true)
+  lastReceivedAt DateTime?
+
+  // Per-platform field mapping, in case a platform's JSON shape
+  // doesn't match our standard format exactly.
+  fieldMapping Json?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   @@unique([organizationId, platform])
-  @@map("platform_credentials")
+  @@map("platform_integrations")
 }
 
 model Lead {
-  id               String       @id @default(uuid())
-  organizationId   String
-  organization     Organization @relation(fields: [organizationId], references: [id])
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
 
-  source           LeadSource
-  sourceLeadId     String?
+  source       LeadSource
+  sourceLeadId String?
 
-  fullName         String
-  phone            String
-  email            String?
+  fullName String
+  phone    String
+  email    String?
+
+  // Link to a specific listing when the platform tells us which one;
+  // propertyInterest stays as a free-text fallback when it can't be
+  // cleanly matched to a Project.
+  projectId        String?
+  project          Project? @relation(fields: [projectId], references: [id])
   propertyInterest String?
-  rawPayload       Json?
 
-  status           LeadStatus   @default(NEW)
+  budgetMin Decimal? @db.Decimal(14, 2)
+  budgetMax Decimal? @db.Decimal(14, 2)
 
-  assignedToId     String?
-  assignedTo       User?        @relation("LeadAssignee", fields: [assignedToId], references: [id])
+  unitType String?
+  city     String?
+  message  String?
 
-  activityLogs     LeadActivityLog[]
+  // When the platform says the enquiry happened (may lag behind createdAt)
+  receivedAt DateTime?
 
-  createdAt        DateTime     @default(now())
-  updatedAt        DateTime     @updatedAt
+  rawPayload Json?
+
+  status LeadStatus @default(NEW)
+
+  assignedToId String?
+  assignedTo   User?   @relation("LeadAssignee", fields: [assignedToId], references: [id])
+
+  activityLogs LeadActivityLog[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   @@unique([source, sourceLeadId])
   @@index([organizationId, status])
@@ -183,19 +346,66 @@ model Lead {
 }
 
 model LeadActivityLog {
-  id            String           @id @default(uuid())
-  leadId        String
-  lead          Lead             @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  id     String @id @default(uuid())
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
 
-  type          LeadActivityType
-  description   String
+  type        LeadActivityType
+  description String
 
   performedById String?
-  performedBy   User?            @relation("ActivityPerformedBy", fields: [performedById], references: [id])
+  performedBy   User?   @relation("ActivityPerformedBy", fields: [performedById], references: [id])
 
-  metadata      Json?
-  createdAt     DateTime         @default(now())
+  metadata  Json?
+  createdAt DateTime @default(now())
 
   @@index([leadId])
   @@map("lead_activity_logs")
+}
+
+model Project {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  name         String
+  description  String?
+  location     String?
+  price        Decimal?      @db.Decimal(14, 2)
+  plotSize     Float?
+  plotSizeUnit PlotSizeUnit? @default(SQFT)
+
+  activePlatforms LeadSource[] // e.g. [NINETYNINE_ACRES, HOUSING_COM]
+
+  isActive Boolean @default(true)
+
+  managers ProjectManager[]
+  leads    Lead[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([organizationId, name])
+  @@index([organizationId])
+  @@map("projects")
+}
+
+model ProjectManager {
+  id String @id @default(uuid())
+
+  projectId String
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  managerId String
+  manager   User   @relation("ProjectAssignments", fields: [managerId], references: [id])
+
+  assignedById String?
+  assignedBy   User?   @relation("ProjectAssignedBy", fields: [assignedById], references: [id])
+
+  assignedAt DateTime @default(now())
+
+  @@unique([projectId, managerId])
+  @@index([projectId])
+  @@index([managerId])
+  @@map("project_managers")
 }

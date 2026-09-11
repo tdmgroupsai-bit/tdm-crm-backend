@@ -14,6 +14,9 @@ async function main() {
     create: {
       id: '00000000-0000-0000-0000-000000000001',
       name: orgName,
+      slug: 'demo-realty-group',
+      contactEmail: 'contact@demorealty.com',
+      isDemo: true,
     },
   });
 

@@ -7,9 +7,9 @@ import {
 } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
 import { User, UserRole } from '@prisma/client';
-import { PrismaService } from '../../../prisma/prisma.service';
+import { PrismaService } from '../../../../prisma/prisma.service';
 import { CreateUserDto } from '../dto/create-user.dto';
-import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
 import { DeleteUserDto } from '../dto/delete-user.dto';
 
 
