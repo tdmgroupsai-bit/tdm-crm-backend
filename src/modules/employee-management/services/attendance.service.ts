@@ -57,6 +57,25 @@ export class AttendanceService {
     });
   }
 
+  async checkOut(actor: AuthenticatedUser): Promise<Attendance> {
+    const today = startOfDay();
+
+    const existing = await this.prisma.attendance.findUnique({
+      where: { userId_date: { userId: actor.userId, date: today } },
+    });
+    if (!existing) {
+      throw new BadRequestException('You have not checked in today yet');
+    }
+    if (existing.checkOutAt) {
+      throw new ConflictException('You have already checked out for today');
+    }
+
+    return this.prisma.attendance.update({
+      where: { id: existing.id },
+      data: { checkOutAt: new Date() },
+    });
+  }
+
   async getToday(actor: AuthenticatedUser): Promise<Attendance | null> {
     return this.prisma.attendance.findUnique({
       where: { userId_date: { userId: actor.userId, date: startOfDay() } },
@@ -114,6 +133,51 @@ export class AttendanceService {
         role: member.role,
         status: record?.status ?? (isToday ? null : AttendanceStatus.ABSENT),
         checkInAt: record?.checkInAt ?? null,
+        checkOutAt: record?.checkOutAt ?? null,
+        notes: record?.notes ?? null,
+      };
+    });
+  }
+
+  /**
+   * Org-wide attendance for a single day, for Admin/Super Admin oversight —
+   * every active Manager/Presales/Postsales/Agent, not just the caller's
+   * direct reports (Admins never check in themselves, so they're excluded
+   * from the list rather than showing up as permanently "not checked in").
+   */
+  async getOrgAttendanceForDate(actor: AuthenticatedUser, dateStr?: string) {
+    if (!([UserRole.ADMIN, UserRole.SUPER_ADMIN] as UserRole[]).includes(actor.role)) {
+      throw new ForbiddenException('Only Admins can request org-wide attendance');
+    }
+
+    const date = startOfDay(dateStr ?? new Date());
+    const isToday = date.getTime() === startOfDay().getTime();
+
+    const orgMembers = await this.prisma.user.findMany({
+      where: {
+        organizationId: actor.organizationId,
+        isActive: true,
+        isDeleted: false,
+        role: { in: [UserRole.MANAGER, UserRole.PRESALES, UserRole.POSTSALES, UserRole.AGENT] },
+      },
+      orderBy: [{ managerId: 'asc' }, { firstName: 'asc' }],
+    });
+
+    const attendances = await this.prisma.attendance.findMany({
+      where: { userId: { in: orgMembers.map((u) => u.id) }, date },
+    });
+    const byUserId = new Map(attendances.map((a) => [a.userId, a]));
+
+    return orgMembers.map((member) => {
+      const record = byUserId.get(member.id);
+      return {
+        userId: member.id,
+        fullName: `${member.firstName} ${member.lastName}`,
+        role: member.role,
+        managerId: member.managerId,
+        status: record?.status ?? (isToday ? null : AttendanceStatus.ABSENT),
+        checkInAt: record?.checkInAt ?? null,
+        checkOutAt: record?.checkOutAt ?? null,
         notes: record?.notes ?? null,
       };
     });

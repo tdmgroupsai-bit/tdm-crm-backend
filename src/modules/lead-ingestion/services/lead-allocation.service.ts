@@ -1,6 +1,12 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { LeadAllocationMode, UserRole } from '@prisma/client';
+import { AttendanceStatus, LeadAllocationMode, LeaveStatus, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
+
+function startOfDay(input: Date = new Date()): Date {
+  const d = new Date(input);
+  d.setHours(0, 0, 0, 0);
+  return d;
+}
 
 /**
  * Handles automatic assignment of newly created/ingested leads.
@@ -70,7 +76,50 @@ export class LeadAllocationService {
       return null;
     }
 
-    return this.rotateAndPersist(organizationId, scopeProjectId, eligibleUserIds);
+    const unavailableUserIds = await this.getUnavailableUserIds(eligibleUserIds);
+
+    const assigneeId = await this.rotateAndPersist(organizationId, scopeProjectId, eligibleUserIds, unavailableUserIds);
+
+    if (!assigneeId) {
+      this.logger.warn(
+        `All ${eligibleUserIds.length} eligible PRESALES team member(s) are absent/on leave today in org ${organizationId}; leaving lead unassigned`,
+      );
+    }
+
+    return assigneeId;
+  }
+
+  /**
+   * Users who are absent or on approved leave today should not receive new
+   * leads. A user with no attendance row yet today is NOT considered
+   * unavailable (the day is still in progress; they haven't had a chance to
+   * check in) — only an explicit ABSENT/ON_LEAVE record or an approved leave
+   * covering today counts.
+   */
+  private async getUnavailableUserIds(userIds: string[]): Promise<Set<string>> {
+    const today = startOfDay();
+
+    const [absentOrOnLeaveToday, onApprovedLeave] = await Promise.all([
+      this.prisma.attendance.findMany({
+        where: {
+          userId: { in: userIds },
+          date: today,
+          status: { in: [AttendanceStatus.ABSENT, AttendanceStatus.ON_LEAVE] },
+        },
+        select: { userId: true },
+      }),
+      this.prisma.leaveRequest.findMany({
+        where: {
+          userId: { in: userIds },
+          status: LeaveStatus.APPROVED,
+          startDate: { lte: today },
+          endDate: { gte: today },
+        },
+        select: { userId: true },
+      }),
+    ]);
+
+    return new Set([...absentOrOnLeaveToday.map((a) => a.userId), ...onApprovedLeave.map((l) => l.userId)]);
   }
 
   private async getOrgWidePool(organizationId: string): Promise<string[]> {
@@ -118,7 +167,8 @@ export class LeadAllocationService {
     organizationId: string,
     projectId: string | null,
     eligibleUserIds: string[],
-  ): Promise<string> {
+    unavailableUserIds: Set<string>,
+  ): Promise<string | null> {
     return this.prisma.$transaction(async (tx) => {
       let state = await tx.leadAllocationState.findFirst({
         where: { organizationId, projectId },
@@ -136,8 +186,25 @@ export class LeadAllocationService {
       }
 
       const lastIndex = state.lastAssignedUserId ? eligibleUserIds.indexOf(state.lastAssignedUserId) : -1;
-      const nextIndex = (lastIndex + 1) % eligibleUserIds.length;
-      const nextUserId = eligibleUserIds[nextIndex];
+
+      // Walk forward through the full, stable ordering (not a filtered
+      // array) so a person's position in the rotation never shifts just
+      // because someone else happens to be absent today — that would cause
+      // uneven turns over time. Skip anyone unavailable today; if everyone
+      // is unavailable, leave the cursor untouched so rotation resumes from
+      // the same point once someone is back, instead of skipping ahead.
+      let nextUserId: string | null = null;
+      for (let step = 1; step <= eligibleUserIds.length; step++) {
+        const candidateId = eligibleUserIds[(lastIndex + step) % eligibleUserIds.length];
+        if (!unavailableUserIds.has(candidateId)) {
+          nextUserId = candidateId;
+          break;
+        }
+      }
+
+      if (!nextUserId) {
+        return null;
+      }
 
       await tx.leadAllocationState.update({
         where: { id: state.id },

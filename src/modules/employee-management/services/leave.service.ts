@@ -66,6 +66,21 @@ export class LeaveService {
     });
   }
 
+  async getOrgLeaveRequests(actor: AuthenticatedUser, status?: LeaveStatus) {
+    if (!([UserRole.ADMIN, UserRole.SUPER_ADMIN] as UserRole[]).includes(actor.role)) {
+      throw new ForbiddenException('Only Admins can view org-wide leave requests');
+    }
+
+    return this.prisma.leaveRequest.findMany({
+      where: {
+        organizationId: actor.organizationId,
+        ...(status ? { status } : {}),
+      },
+      include: { user: { select: { id: true, firstName: true, lastName: true, role: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
   async approve(actor: AuthenticatedUser, leaveId: string, dto: ReviewLeaveDto): Promise<LeaveRequest> {
     const leave = await this.assertReviewable(actor, leaveId);
 

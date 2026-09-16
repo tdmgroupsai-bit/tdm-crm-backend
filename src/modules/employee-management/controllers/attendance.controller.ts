@@ -22,6 +22,12 @@ export class AttendanceController {
     return this.attendanceService.checkIn(actor, dto);
   }
 
+  @Post('check-out')
+  @ApiOperation({ summary: "Mark today's check-out time" })
+  checkOut(@CurrentUser() actor: AuthenticatedUser) {
+    return this.attendanceService.checkOut(actor);
+  }
+
   @Get('today')
   @ApiOperation({ summary: "Get the caller's own attendance status for today" })
   getToday(@CurrentUser() actor: AuthenticatedUser) {
@@ -40,6 +46,14 @@ export class AttendanceController {
   @ApiOperation({ summary: "Manager's rollup of their team's attendance for a single day (defaults to today)" })
   getTeam(@CurrentUser() actor: AuthenticatedUser, @Query('date') date?: string) {
     return this.attendanceService.getTeamAttendanceForDate(actor, date);
+  }
+
+  @Get('org')
+  @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
+  @ApiQuery({ name: 'date', required: false, example: '2026-09-16' })
+  @ApiOperation({ summary: 'Org-wide attendance rollup for a single day (Admin/Super Admin only)' })
+  getOrg(@CurrentUser() actor: AuthenticatedUser, @Query('date') date?: string) {
+    return this.attendanceService.getOrgAttendanceForDate(actor, date);
   }
 
   @Get(':employeeId')

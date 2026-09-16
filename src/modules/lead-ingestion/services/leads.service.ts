@@ -169,7 +169,7 @@ export class LeadsService {
           : {}),
       },
       include: {
-        assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true } },
+        assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -180,7 +180,7 @@ export class LeadsService {
       where: { id },
       include: {
         activityLogs: { orderBy: { createdAt: 'desc' } },
-        assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true } },
+        assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
       },
     });
 
@@ -189,5 +189,46 @@ export class LeadsService {
     }
 
     return lead;
+  }
+
+  async updateStatus(actor: AuthenticatedUser, leadId: string, newStatus: LeadStatus): Promise<Lead> {
+    const lead = await this.prisma.lead.findUnique({
+      where: { id: leadId },
+      include: { assignedTo: { select: { id: true, managerId: true } } },
+    });
+    if (!lead || lead.organizationId !== actor.organizationId) {
+      throw new NotFoundException('Lead not found');
+    }
+
+    const isOwnLead = lead.assignedToId === actor.userId;
+    const isManagerOfAssignee = actor.role === UserRole.MANAGER && lead.assignedTo?.managerId === actor.userId;
+    const isPrivileged = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
+
+    if (!isOwnLead && !isManagerOfAssignee && !isPrivileged) {
+      throw new ForbiddenException("You do not have permission to change this lead's status");
+    }
+
+    if (lead.status === newStatus) {
+      throw new BadRequestException('Lead is already in this status');
+    }
+
+    const previousStatus = lead.status;
+
+    const updated = await this.prisma.lead.update({
+      where: { id: leadId },
+      data: { status: newStatus },
+    });
+
+    await this.prisma.leadActivityLog.create({
+      data: {
+        leadId: lead.id,
+        type: LeadActivityType.STATUS_UPDATED,
+        description: `Status changed from ${previousStatus} to ${newStatus} by ${actor.email}`,
+        performedById: actor.userId,
+        metadata: { previousStatus, newStatus },
+      },
+    });
+
+    return updated;
   }
 }

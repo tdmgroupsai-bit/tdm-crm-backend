@@ -19,6 +19,7 @@ import { LeadsService } from '../services/leads.service';
 import { CreateLeadManualDto } from '../dto/create-lead-manual.dto';
 import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { AssignLeadDto } from '../dto/assign-lead.dto';
+import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
 
 // Maps each external portal source to the env var holding its shared webhook secret.
 const PORTAL_SECRET_ENV_KEY: Partial<Record<LeadSource, string>> = {
@@ -94,6 +95,14 @@ export class LeadsController {
   @ApiOperation({ summary: 'Manually (re)assign a lead to a specific team member' })
   assign(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: AssignLeadDto) {
     return this.leadsService.assign(actor, id, dto.assignedToId);
+  }
+
+  @Patch(':id/status')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: "Change a lead's status (the assignee, their manager, or an admin/super admin)" })
+  updateStatus(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: UpdateLeadStatusDto) {
+    return this.leadsService.updateStatus(actor, id, dto.status);
   }
 
   @Get()

@@ -527,8 +527,9 @@ model Attendance {
   date   DateTime          @db.Date
   status AttendanceStatus
 
-  markedBy  AttendanceMarkedBy @default(EMPLOYEE)
-  checkInAt DateTime?
+  markedBy   AttendanceMarkedBy @default(EMPLOYEE)
+  checkInAt  DateTime?
+  checkOutAt DateTime?
 
   leaveRequestId String?
   leaveRequest   LeaveRequest? @relation(fields: [leaveRequestId], references: [id])

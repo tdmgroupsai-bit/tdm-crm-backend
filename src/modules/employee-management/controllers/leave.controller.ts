@@ -1,6 +1,6 @@
-import { Body, Controller, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { UserRole } from '@prisma/client';
+import { Body, Controller, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
+import { LeaveStatus, UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { Roles } from '../../../common/decorators/roles.decorator';
@@ -33,6 +33,14 @@ export class LeaveController {
   @ApiOperation({ summary: "Pending leave requests from the Manager's direct team" })
   getTeamPending(@CurrentUser() actor: AuthenticatedUser) {
     return this.leaveService.getTeamPending(actor);
+  }
+
+  @Get('org')
+  @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
+  @ApiQuery({ name: 'status', required: false, enum: LeaveStatus })
+  @ApiOperation({ summary: 'All leave requests org-wide, optionally filtered by status (Admin/Super Admin only)' })
+  getOrg(@CurrentUser() actor: AuthenticatedUser, @Query('status') status?: LeaveStatus) {
+    return this.leaveService.getOrgLeaveRequests(actor, status);
   }
 
   @Patch(':id/approve')
