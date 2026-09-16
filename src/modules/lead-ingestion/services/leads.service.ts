@@ -159,7 +159,7 @@ export class LeadsService {
     return updated;
   }
 
-  async findAll(actor: AuthenticatedUser, status?: LeadStatus): Promise<Lead[]> {
+  async findAll(actor: AuthenticatedUser, status?: LeadStatus) {
     return this.prisma.lead.findMany({
       where: {
         organizationId: actor.organizationId,
@@ -168,14 +168,20 @@ export class LeadsService {
           ? { assignedToId: actor.userId }
           : {}),
       },
+      include: {
+        assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true } },
+      },
       orderBy: { createdAt: 'desc' },
     });
   }
 
-  async findOne(actor: AuthenticatedUser, id: string): Promise<Lead> {
+  async findOne(actor: AuthenticatedUser, id: string) {
     const lead = await this.prisma.lead.findUnique({
       where: { id },
-      include: { activityLogs: { orderBy: { createdAt: 'desc' } } },
+      include: {
+        activityLogs: { orderBy: { createdAt: 'desc' } },
+        assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true } },
+      },
     });
 
     if (!lead || lead.organizationId !== actor.organizationId) {

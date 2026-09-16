@@ -122,6 +122,32 @@ enum LeadAllocationMode {
   PROJECT_WISE
 }
 
+enum AttendanceStatus {
+  PRESENT
+  HALF_DAY
+  ON_SITE_VISIT
+  ON_LEAVE
+  ABSENT
+}
+
+enum AttendanceMarkedBy {
+  EMPLOYEE
+  SYSTEM
+  MANAGER
+}
+
+enum LeaveStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum TargetMetric {
+  CALLS
+  CONVERSIONS
+}
+
 model Organization {
   id   String @id @default(uuid())
   name String
@@ -153,6 +179,9 @@ model Organization {
   platformIntegrations PlatformIntegration[]
   allocationStates     LeadAllocationState[]
   auditLogs            OrganizationAuditLog[]
+  attendances          Attendance[]
+  leaveRequests        LeaveRequest[]
+  targets              Target[]
 
   @@map("organizations")
 }
@@ -190,6 +219,10 @@ model User {
   role         UserRole
   isActive     Boolean  @default(true)
 
+  phone        String?
+  employeeCode String?
+  photoUrl     String?
+
   isDeleted Boolean   @default(false)
   deletedAt DateTime?
 
@@ -217,10 +250,17 @@ model User {
 
   lastAssignedAllocationStates LeadAllocationState[] @relation("LastAssignedAllocation")
 
+  attendances   Attendance[]   @relation("AttendanceUser")
+  leaveRequests LeaveRequest[] @relation("LeaveApplicant")
+  leaveReviews  LeaveRequest[] @relation("LeaveReviewer")
+  targets       Target[]       @relation("TargetEmployee")
+  targetsSet    Target[]       @relation("TargetSetBy")
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@unique([organizationId, email])
+  @@unique([organizationId, employeeCode])
   @@index([organizationId, role])
   @@index([managerId])
   @@index([organizationId, isDeleted])
@@ -445,4 +485,86 @@ model LeadAllocationState {
   @@index([projectId])
   @@index([lastAssignedUserId])
   @@map("lead_allocation_states")
+}
+
+model LeaveRequest {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  userId String
+  user   User   @relation("LeaveApplicant", fields: [userId], references: [id])
+
+  startDate DateTime @db.Date
+  endDate   DateTime @db.Date
+  reason    String
+
+  status LeaveStatus @default(PENDING)
+
+  reviewedById  String?
+  reviewedBy    User?     @relation("LeaveReviewer", fields: [reviewedById], references: [id])
+  reviewedAt    DateTime?
+  reviewComment String?
+
+  attendances Attendance[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId, status])
+  @@index([userId])
+  @@map("leave_requests")
+}
+
+model Attendance {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  userId String
+  user   User   @relation("AttendanceUser", fields: [userId], references: [id])
+
+  date   DateTime          @db.Date
+  status AttendanceStatus
+
+  markedBy  AttendanceMarkedBy @default(EMPLOYEE)
+  checkInAt DateTime?
+
+  leaveRequestId String?
+  leaveRequest   LeaveRequest? @relation(fields: [leaveRequestId], references: [id])
+
+  notes String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, date])
+  @@index([organizationId, date])
+  @@index([userId, date])
+  @@map("attendances")
+}
+
+model Target {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  userId String
+  user   User   @relation("TargetEmployee", fields: [userId], references: [id])
+
+  periodYear  Int
+  periodMonth Int
+
+  metric      TargetMetric
+  targetValue Int
+
+  setById String
+  setBy   User   @relation("TargetSetBy", fields: [setById], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, periodYear, periodMonth])
+  @@index([organizationId, periodYear, periodMonth])
+  @@map("targets")
 }
