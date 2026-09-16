@@ -9,17 +9,18 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
-import { JwtAuthGuard } from '../../../../common/guards/jwt-auth.guard';
-import { RolesGuard } from '../../../../common/guards/roles.guard';
-import { Roles } from '../../../../common/decorators/roles.decorator';
-import { CurrentUser } from '../../../../common/decorators/current-user.decorator';
-import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
+import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
+import { RolesGuard } from '../../../common/guards/roles.guard';
+import { Roles } from '../../../common/decorators/roles.decorator';
+import { CurrentUser } from '../../../common/decorators/current-user.decorator';
+import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { PlatformIntegrationService } from '../services/platform-integration.service';
 import { CreatePlatformIntegrationDto } from '../dto/create-platform-integration.dto';
 import { UpdatePlatformIntegrationDto } from '../dto/update-platform-integration.dto';
 
-// Only Admin/Super Admin should ever set up or see integration
-// details — presales/agents have no reason to touch webhook config.
+// Default: Admin/Super Admin only. Managers get read-only access via
+// per-method @Roles overrides on findAll/findOne below (see there) —
+// they can see where leads come from, but not touch webhook config.
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
 @Controller('platform-integrations')
@@ -39,12 +40,16 @@ export class PlatformIntegrationController {
   }
 
   // List view — secret withheld here. This is for monitoring status
-  // (isActive, lastReceivedAt), not credential retrieval.
+  // (isActive, lastReceivedAt), not credential retrieval. Managers can
+  // view integrations for visibility into where their leads come from,
+  // but cannot create/edit/deactivate them or reveal secrets.
+  @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.MANAGER)
   @Get()
   findAll(@CurrentUser() user: AuthenticatedUser) {
     return this.platformIntegrationService.findAllForOrg(user.organizationId);
   }
 
+  @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.MANAGER)
   @Get(':id')
   findOne(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
     return this.platformIntegrationService.findOneForOrg(

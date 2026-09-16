@@ -1,12 +1,16 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { timingSafeEqual } from 'crypto';
-import { PlatformIntegration } from '@prisma/client';
+import { LeadActivityType, LeadStatus, PlatformIntegration } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { IncomingLeadWebhookDto } from '../dto/incoming-lead-webhook.dto';
+import { LeadAllocationService } from './lead-allocation.service';
 
 @Injectable()
 export class LeadsWebhookService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly allocationService: LeadAllocationService,
+  ) {}
 
   async findByToken(token: string): Promise<PlatformIntegration | null> {
     return this.prisma.platformIntegration.findUnique({
@@ -77,6 +81,14 @@ export class LeadsWebhookService {
       projectId = project?.id;
     }
 
+    // Auto-allocate to a presales team member the moment the lead is
+    // saved: project-wise pool when the org uses PROJECT_WISE mode and the
+    // project resolved above, otherwise (or as a fallback) the org-wide pool.
+    const assignedToId = await this.allocationService.selectAssignee(
+      integration.organizationId,
+      projectId ?? null,
+    );
+
     const lead = await this.prisma.lead.create({
       data: {
         organizationId: integration.organizationId,
@@ -97,8 +109,21 @@ export class LeadsWebhookService {
           : undefined,
         // Prisma Json field
          rawPayload: { ...payload },
+        status: assignedToId ? LeadStatus.ASSIGNED : LeadStatus.NEW,
+        assignedToId,
+        assignedAt: assignedToId ? new Date() : null,
       },
     });
 
-   return { status: 'created' as const, leadId: lead.id, };}
+    await this.prisma.leadActivityLog.create({
+      data: {
+        leadId: lead.id,
+        type: LeadActivityType.CREATED,
+        description: `Lead ingested via webhook from ${integration.platform}${assignedToId ? ' and auto-assigned' : ''}`,
+        metadata: { assignedToId, source: integration.platform, projectId: projectId ?? null },
+      },
+    });
+
+    return { status: 'created' as const, leadId: lead.id, assignedToId };
+  }
 }

@@ -1,0 +1,104 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  Patch,
+  Post,
+  UseGuards,
+} from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { UserRole } from '@prisma/client';
+import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { RolesGuard } from '../../common/guards/roles.guard';
+import { Roles } from '../../common/decorators/roles.decorator';
+import { CurrentUser, AuthenticatedUser } from '../../common/decorators/current-user.decorator';
+import { LeadAllocationSettingsService } from './lead-allocation-settings.service';
+import { UpdateLeadAllocationSettingsDto } from './dto/update-lead-allocation-settings.dto';
+import { UpdateAutoAllocationDto } from './dto/update-auto-allocation.dto';
+import { AssignProjectPresalesDto } from './dto/assign-project-presales.dto';
+
+@ApiTags('lead-allocation-settings')
+@Controller('lead-allocation')
+@UseGuards(JwtAuthGuard, RolesGuard)
+export class LeadAllocationSettingsController {
+  constructor(private readonly settingsService: LeadAllocationSettingsService) {}
+
+  @Get('settings')
+  @Roles(UserRole.ADMIN)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: "Get the organization's current lead allocation mode and AutoPilot status" })
+  getSettings(@CurrentUser() user: AuthenticatedUser) {
+    return this.settingsService.getSettings(user.organizationId);
+  }
+
+  @Patch('settings')
+  @Roles(UserRole.ADMIN)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: 'Switch between ORG_WIDE and PROJECT_WISE allocation' })
+  updateSettings(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: UpdateLeadAllocationSettingsDto,
+  ) {
+    return this.settingsService.updateSettings(user.organizationId, dto);
+  }
+
+  @Patch('autopilot')
+  @Roles(UserRole.ADMIN)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary:
+      'Toggle AutoPilot: when on (default), new leads are auto-assigned via round-robin; when off, they are left unassigned for manual assignment',
+  })
+  updateAutoAllocation(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: UpdateAutoAllocationDto,
+  ) {
+    return this.settingsService.updateAutoAllocation(user.organizationId, dto);
+  }
+
+  @Post('projects/:projectId/presales')
+  @Roles(UserRole.ADMIN, UserRole.MANAGER)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: 'Assign a PRESALES user to a project (for PROJECT_WISE allocation)' })
+  assignProjectPresales(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('projectId') projectId: string,
+    @Body() dto: AssignProjectPresalesDto,
+  ) {
+    return this.settingsService.assignProjectPresales(
+      user.organizationId,
+      projectId,
+      dto,
+      user.userId,
+    );
+  }
+
+  @Get('projects/:projectId/presales')
+  @Roles(UserRole.ADMIN, UserRole.MANAGER)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: 'List PRESALES users assigned to a project' })
+  getProjectPresales(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('projectId') projectId: string,
+  ) {
+    return this.settingsService.getProjectPresales(user.organizationId, projectId);
+  }
+
+  @Delete('projects/:projectId/presales/:presalesId')
+  @Roles(UserRole.ADMIN, UserRole.MANAGER)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: 'Remove a PRESALES user from a project' })
+  removeProjectPresales(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('projectId') projectId: string,
+    @Param('presalesId') presalesId: string,
+  ) {
+    return this.settingsService.removeProjectPresales(
+      user.organizationId,
+      projectId,
+      presalesId,
+    );
+  }
+}

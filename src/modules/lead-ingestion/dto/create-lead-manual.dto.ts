@@ -24,6 +24,15 @@ export class CreateLeadManualDto {
 
   @ApiProperty({
     required: false,
+    description:
+      'Project this lead is interested in. Drives project-wise auto-allocation when the organization uses PROJECT_WISE mode.',
+  })
+  @IsOptional()
+  @IsString()
+  projectId?: string;
+
+  @ApiProperty({
+    required: false,
     description: 'Optionally assign the lead to a specific user at creation time',
   })
   @IsOptional()

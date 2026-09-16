@@ -5,19 +5,12 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Lead, LeadActivityType, LeadSource, LeadStatus, Prisma, UserRole } from '@prisma/client';
+import { Lead, LeadActivityType, LeadSource, LeadStatus, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { CreateLeadManualDto } from '../dto/create-lead-manual.dto';
 import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { LeadAllocationService } from './lead-allocation.service';
-import { LeadQueryDto } from '../dto/lead-querry-dto';
-
-const SELF_SCOPED_ROLES: UserRole[] = [
-  UserRole.AGENT,
-  UserRole.PRESALES,
-  UserRole.POSTSALES,
-];
 
 @Injectable()
 export class LeadsService {
@@ -27,6 +20,15 @@ export class LeadsService {
   ) {}
 
   async createManual(actor: AuthenticatedUser, dto: CreateLeadManualDto): Promise<Lead> {
+    if (dto.projectId) {
+      const project = await this.prisma.project.findFirst({
+        where: { id: dto.projectId, organizationId: actor.organizationId },
+      });
+      if (!project) {
+        throw new BadRequestException('projectId does not reference a project in your organization');
+      }
+    }
+
     let assignedToId: string | null = dto.assignedToId ?? null;
 
     if (assignedToId) {
@@ -37,7 +39,7 @@ export class LeadsService {
         throw new BadRequestException('assignedToId does not reference a user in your organization');
       }
     } else {
-      assignedToId = await this.allocationService.selectAssignee(actor.organizationId);
+      assignedToId = await this.allocationService.selectAssignee(actor.organizationId, dto.projectId ?? null);
     }
 
     const lead = await this.prisma.lead.create({
@@ -47,9 +49,11 @@ export class LeadsService {
         fullName: dto.fullName,
         phone: dto.phone,
         email: dto.email,
+        projectId: dto.projectId,
         propertyInterest: dto.propertyInterest,
         status: assignedToId ? LeadStatus.ASSIGNED : LeadStatus.NEW,
         assignedToId,
+        assignedAt: assignedToId ? new Date() : null,
       },
     });
 
@@ -98,6 +102,7 @@ export class LeadsService {
         rawPayload: dto.rawPayload as any,
         status: assignedToId ? LeadStatus.ASSIGNED : LeadStatus.NEW,
         assignedToId,
+        assignedAt: assignedToId ? new Date() : null,
       },
     });
 
@@ -105,7 +110,7 @@ export class LeadsService {
       data: {
         leadId: lead.id,
         type: LeadActivityType.CREATED,
-        description: `Lead ingested from portal ${dto.source} (external id: ${dto.sourceLeadId})`,
+        description: `Lead ingested from portal ${dto.source} (external id: ${dto.sourceLeadId})${assignedToId ? ' and auto-assigned' : ''}`,
         metadata: { assignedToId, source: dto.source },
       },
     });
@@ -136,6 +141,7 @@ export class LeadsService {
       where: { id: leadId },
       data: {
         assignedToId,
+        assignedAt: new Date(),
         status: lead.status === LeadStatus.NEW ? LeadStatus.ASSIGNED : lead.status,
       },
     });
@@ -153,38 +159,17 @@ export class LeadsService {
     return updated;
   }
 
-  async findAll(actor: AuthenticatedUser, query: LeadQueryDto) {
-    const where: Prisma.LeadWhereInput = {
-      organizationId: actor.organizationId,
-    };
-
-    if (SELF_SCOPED_ROLES.includes(actor.role)) {
-      where.assignedToId = actor.userId;
-    }
-
-    if (query.source) where.source = query.source;
-    if (query.status) where.status = query.status;
-    if (query.fromDate || query.toDate) {
-      where.createdAt = {
-        ...(query.fromDate ? { gte: new Date(query.fromDate) } : {}),
-        ...(query.toDate ? { lte: new Date(query.toDate) } : {}),
-      };
-    }
-
-    const page = query.page ?? 1;
-    const pageSize = query.pageSize ?? 25;
-
-    const [items, total] = await Promise.all([
-      this.prisma.lead.findMany({
-        where,
-        orderBy: { createdAt: 'desc' },
-        skip: (page - 1) * pageSize,
-        take: pageSize,
-      }),
-      this.prisma.lead.count({ where }),
-    ]);
-
-    return { items, total, page, pageSize };
+  async findAll(actor: AuthenticatedUser, status?: LeadStatus): Promise<Lead[]> {
+    return this.prisma.lead.findMany({
+      where: {
+        organizationId: actor.organizationId,
+        ...(status ? { status } : {}),
+        ...(actor.role === UserRole.AGENT || actor.role === UserRole.PRESALES || actor.role === UserRole.POSTSALES
+          ? { assignedToId: actor.userId }
+          : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+    });
   }
 
   async findOne(actor: AuthenticatedUser, id: string): Promise<Lead> {

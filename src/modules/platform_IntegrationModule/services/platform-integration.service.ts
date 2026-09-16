@@ -1,7 +1,7 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PlatformIntegration, Prisma } from '@prisma/client';
-import { PrismaService } from '../../../../prisma/prisma.service';
+import { PlatformIntegration, Prisma } from '@prisma/client/default.js';
+import { PrismaService } from '../../../prisma/prisma.service';
 import { CreatePlatformIntegrationDto } from '../dto/create-platform-integration.dto';
 import { UpdatePlatformIntegrationDto } from '../dto/update-platform-integration.dto';
 

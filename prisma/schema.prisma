@@ -25,7 +25,6 @@ enum PlotSizeUnit {
 
 enum LeadSource {
   MANUAL
-
   NINETYNINE_ACRES
   MAGIC_BRICKS
   HOUSING_COM
@@ -37,50 +36,39 @@ enum LeadSource {
   COMMON_FLOOR
   OLX
   HOME_ONLINE
-
   TATA_HOUSING
-
   FACEBOOK
   INSTAGRAM
   META_LEAD_ADS
   META_CLICK_TO_WHATSAPP
-
   GOOGLE_ADS
   GOOGLE_SEARCH
   GOOGLE_BUSINESS_PROFILE
   YOUTUBE_ADS
-
   WEBSITE
   WHATSAPP
   PHONE_CALL
   WALK_IN
-
   CHANNEL_PARTNER
   BROKER
   PROPERTY_CONSULTANT
-
   REFERRAL
   CUSTOMER_REFERRAL
   EMPLOYEE_REFERRAL
-
   PROPERTY_EXHIBITION
   PROPERTY_EXPO
   OPEN_HOUSE
   INVESTOR_MEET
-
   NEWSPAPER
   MAGAZINE
   HOARDING
   BILLBOARD
   RADIO
   TELEVISION
-
   SMS_CAMPAIGN
   EMAIL_CAMPAIGN
-
   COLD_CALLING
   EXISTING_DATABASE
-
   OTHER
 }
 
@@ -129,6 +117,11 @@ enum OrganizationAuditAction {
   ORG_ARCHIVED
 }
 
+enum LeadAllocationMode {
+  ORG_WIDE
+  PROJECT_WISE
+}
+
 model Organization {
   id   String @id @default(uuid())
   name String
@@ -146,6 +139,9 @@ model Organization {
   suspendedAt      DateTime?
   suspendedReason  String?
 
+  leadAllocationMode    LeadAllocationMode @default(ORG_WIDE)
+  autoAllocationEnabled Boolean            @default(true)
+
   isDemo Boolean @default(false)
 
   createdAt DateTime @default(now())
@@ -155,6 +151,7 @@ model Organization {
   leads                Lead[]
   projects             Project[]
   platformIntegrations PlatformIntegration[]
+  allocationStates     LeadAllocationState[]
   auditLogs            OrganizationAuditLog[]
 
   @@map("organizations")
@@ -212,9 +209,13 @@ model User {
   auditLogsAsTarget     UserAuditLog[]         @relation("AuditTargetUser")
   orgAuditLogsPerformed OrganizationAuditLog[] @relation("OrgAuditPerformedBy")
 
-  // Many-to-many with Project via explicit join table
   projectAssignments     ProjectManager[] @relation("ProjectAssignments")
   projectAssignmentsMade ProjectManager[] @relation("ProjectAssignedBy")
+
+  projectPresalesAssignments     ProjectPresales[] @relation("ProjectPresales")
+  projectPresalesAssignmentsMade ProjectPresales[] @relation("ProjectPresalesAssignedBy")
+
+  lastAssignedAllocationStates LeadAllocationState[] @relation("LastAssignedAllocation")
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -223,6 +224,7 @@ model User {
   @@index([organizationId, role])
   @@index([managerId])
   @@index([organizationId, isDeleted])
+  @@index([organizationId, role, isActive, isDeleted])
   @@map("users")
 }
 
@@ -261,9 +263,6 @@ model RefreshToken {
   @@map("refresh_tokens")
 }
 
-// Replaces PlatformCredential. Built for the webhook-receive flow:
-// we generate a token + secret, hand them to the platform's RM, and
-// leads get POSTed to us — instead of us logging into the platform.
 model PlatformIntegration {
   id             String       @id @default(uuid())
   organizationId String
@@ -271,30 +270,22 @@ model PlatformIntegration {
 
   platform LeadSource
 
-  // Forms the receiving URL: /api/webhooks/leads/{webhookToken}
-  webhookToken String @unique @default(uuid())
-
-  // Optional shared secret for platforms that support signing/verifying
-  // requests (sent as a header). Not every platform will support this,
-  // so treat verification as best-effort, not mandatory.
+  webhookToken  String @unique @default(uuid())
   webhookSecret String @default(uuid())
 
-  // RM contact — optional, filled in whenever it's actually known
   rmName  String?
   rmEmail String?
   rmPhone String?
 
   isActive       Boolean   @default(true)
   lastReceivedAt DateTime?
-
-  // Per-platform field mapping, in case a platform's JSON shape
-  // doesn't match our standard format exactly.
-  fieldMapping Json?
+  fieldMapping   Json?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@unique([organizationId, platform])
+  @@index([organizationId, isActive])
   @@map("platform_integrations")
 }
 
@@ -310,9 +301,6 @@ model Lead {
   phone    String
   email    String?
 
-  // Link to a specific listing when the platform tells us which one;
-  // propertyInterest stays as a free-text fallback when it can't be
-  // cleanly matched to a Project.
   projectId        String?
   project          Project? @relation(fields: [projectId], references: [id])
   propertyInterest String?
@@ -324,15 +312,14 @@ model Lead {
   city     String?
   message  String?
 
-  // When the platform says the enquiry happened (may lag behind createdAt)
   receivedAt DateTime?
-
   rawPayload Json?
 
   status LeadStatus @default(NEW)
 
   assignedToId String?
-  assignedTo   User?   @relation("LeadAssignee", fields: [assignedToId], references: [id])
+  assignedTo   User?     @relation("LeadAssignee", fields: [assignedToId], references: [id])
+  assignedAt   DateTime?
 
   activityLogs LeadActivityLog[]
 
@@ -342,6 +329,8 @@ model Lead {
   @@unique([source, sourceLeadId])
   @@index([organizationId, status])
   @@index([assignedToId, status])
+  @@index([organizationId, assignedToId, status])
+  @@index([projectId, status])
   @@map("leads")
 }
 
@@ -360,6 +349,8 @@ model LeadActivityLog {
   createdAt DateTime @default(now())
 
   @@index([leadId])
+  @@index([performedById])
+  @@index([leadId, type])
   @@map("lead_activity_logs")
 }
 
@@ -375,18 +366,22 @@ model Project {
   plotSize     Float?
   plotSizeUnit PlotSizeUnit? @default(SQFT)
 
-  activePlatforms LeadSource[] // e.g. [NINETYNINE_ACRES, HOUSING_COM]
+  activePlatforms LeadSource[]
 
   isActive Boolean @default(true)
 
   managers ProjectManager[]
+  presales ProjectPresales[]
   leads    Lead[]
+
+  allocationStates LeadAllocationState[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@unique([organizationId, name])
   @@index([organizationId])
+  @@index([organizationId, isActive])
   @@map("projects")
 }
 
@@ -408,4 +403,46 @@ model ProjectManager {
   @@index([projectId])
   @@index([managerId])
   @@map("project_managers")
+}
+
+model ProjectPresales {
+  id String @id @default(uuid())
+
+  projectId String
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  presalesId String
+  presales   User   @relation("ProjectPresales", fields: [presalesId], references: [id])
+
+  assignedById String?
+  assignedBy   User?   @relation("ProjectPresalesAssignedBy", fields: [assignedById], references: [id])
+
+  assignedAt DateTime @default(now())
+
+  @@unique([projectId, presalesId])
+  @@index([projectId])
+  @@index([presalesId])
+  @@map("project_presales")
+}
+
+model LeadAllocationState {
+  id String @id @default(uuid())
+
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  projectId String?
+  project   Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  lastAssignedUserId String?
+  lastAssignedUser   User?   @relation("LastAssignedAllocation", fields: [lastAssignedUserId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([organizationId, projectId])
+  @@index([organizationId])
+  @@index([projectId])
+  @@index([lastAssignedUserId])
+  @@map("lead_allocation_states")
 }

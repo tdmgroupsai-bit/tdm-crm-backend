@@ -1,8 +1,8 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma, UserRole } from '@prisma/client';
-import { PrismaService } from '../../../../prisma/prisma.service';
+import { PrismaService } from '../../../prisma/prisma.service';
 import { LeadQueryDto } from '../dto/lead-query.dto';
-import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
+import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 
 // Assumption (flagged to the user, not yet confirmed either way):
 // these three roles see only leads assigned to them; everyone else

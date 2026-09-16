@@ -1,4 +1,7 @@
 import 'reflect-metadata';
+import * as dotenv from 'dotenv';
+dotenv.config();
+
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe, Logger } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
@@ -7,7 +10,19 @@ import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
-  const app = await NestFactory.create(AppModule, { cors: true });
+
+  const corsOrigins = process.env.CORS_ORIGINS
+    ? process.env.CORS_ORIGINS.split(',').map((origin) => origin.trim())
+    : [];
+
+  const app = await NestFactory.create(AppModule, {
+    cors: {
+      origin: corsOrigins,
+      methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'x-webhook-secret'],
+      credentials: false,
+    },
+  });
 
   app.useGlobalPipes(
     new ValidationPipe({
@@ -34,6 +49,7 @@ async function bootstrap() {
   const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
   await app.listen(port);
   logger.log(`Application listening on port ${port}`);
+  logger.log(`CORS enabled for: ${corsOrigins.join(', ') || '(none configured)'}`);
   logger.log(`Swagger docs available at /api/docs`);
 }
 

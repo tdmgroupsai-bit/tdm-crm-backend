@@ -12,14 +12,13 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
-import { LeadSource } from '@prisma/client';
+import { LeadSource, LeadStatus } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { LeadsService } from '../services/leads.service';
 import { CreateLeadManualDto } from '../dto/create-lead-manual.dto';
 import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { AssignLeadDto } from '../dto/assign-lead.dto';
-import { LeadQueryDto } from '../dto/lead-querry-dto';
 
 // Maps each external portal source to the env var holding its shared webhook secret.
 const PORTAL_SECRET_ENV_KEY: Partial<Record<LeadSource, string>> = {
@@ -44,11 +43,42 @@ export class LeadsController {
     return this.leadsService.createManual(actor, dto);
   }
 
+  @Post('portal-ingest')
+  @ApiHeader({
+    name: 'x-webhook-secret',
+    description: 'Shared secret configured per-portal, verified against server-side environment config',
+  })
+  @ApiOperation({
+    summary: 'Server-to-server ingestion endpoint for external portal webhooks (99acres, Housing.com, NoBroker)',
+    description:
+      'Not protected by user JWT auth since it is called directly by external systems. ' +
+      'Instead, the caller must present the correct x-webhook-secret header for the given `source`. ' +
+      'Secrets are configured via NINETYNINE_ACRES_WEBHOOK_SECRET / HOUSING_COM_WEBHOOK_SECRET / NOBROKER_WEBHOOK_SECRET env vars.',
+  })
+  async portalIngest(@Headers('x-webhook-secret') providedSecret: string, @Body() dto: PortalIngestDto) {
+    const envKey = PORTAL_SECRET_ENV_KEY[dto.source];
+    const expectedSecret = envKey ? this.configService.get<string>(envKey) : undefined;
+
+    if (!expectedSecret || providedSecret !== expectedSecret) {
+      throw new ForbiddenException('Invalid or missing webhook secret for this portal source');
+    }
+
+    // In a full multi-tenant deployment this would resolve organizationId
+    // from a per-organization API key/credential record rather than a
+    // single shared secret; PlatformCredential models that mapping.
+    const credential = await this.resolveOrganizationForSource(dto.source, providedSecret);
+
+    return this.leadsService.ingestFromPortal(credential.organizationId, dto);
+  }
 
   private async resolveOrganizationForSource(
     source: LeadSource,
     _secret: string,
   ): Promise<{ organizationId: string }> {
+    // Simplified single-tenant resolution for this scaffold: falls back to
+    // the DEFAULT_INGESTION_ORG_ID env var, or the first organization found.
+    // Replace with a PlatformCredential-backed lookup for full multi-tenant
+    // webhook routing (matching apiKey -> organizationId).
     const orgId = this.configService.get<string>('DEFAULT_INGESTION_ORG_ID');
     if (orgId) {
       return { organizationId: orgId };
@@ -69,9 +99,9 @@ export class LeadsController {
   @Get()
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: 'List leads scoped to the organization, filterable by source/status/date range' })
-  findAll(@CurrentUser() actor: AuthenticatedUser, @Query() query: LeadQueryDto) {
-    return this.leadsService.findAll(actor, query);
+  @ApiOperation({ summary: 'List leads scoped to the organization (and own assignments, for individual contributors)' })
+  findAll(@CurrentUser() actor: AuthenticatedUser, @Query('status') status?: LeadStatus) {
+    return this.leadsService.findAll(actor, status);
   }
 
   @Get(':id')
