@@ -5,11 +5,12 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Lead, LeadActivityType, LeadSource, LeadStatus, UserRole } from '@prisma/client';
+import { Lead, LeadActivityType, LeadProgressStage, LeadSource, LeadStatus, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { CreateLeadManualDto } from '../dto/create-lead-manual.dto';
 import { PortalIngestDto } from '../dto/portal-ingest.dto';
+import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
 import { LeadAllocationService } from './lead-allocation.service';
 
 @Injectable()
@@ -54,6 +55,9 @@ export class LeadsService {
         status: assignedToId ? LeadStatus.ASSIGNED : LeadStatus.NEW,
         assignedToId,
         assignedAt: assignedToId ? new Date() : null,
+        referredByName: dto.referredByName,
+        referredByEmail: dto.referredByEmail,
+        referredByPhone: dto.referredByPhone,
       },
     });
 
@@ -61,9 +65,9 @@ export class LeadsService {
       data: {
         leadId: lead.id,
         type: LeadActivityType.CREATED,
-        description: `Lead manually created by ${actor.email}${assignedToId ? ' and auto/manually assigned' : ''}`,
+        description: `Lead manually created by ${actor.email}${assignedToId ? ' and auto/manually assigned' : ''}${dto.referredByName ? ` (referred by ${dto.referredByName})` : ''}`,
         performedById: actor.userId,
-        metadata: { assignedToId },
+        metadata: { assignedToId, referredByName: dto.referredByName ?? null },
       },
     });
 
@@ -191,7 +195,9 @@ export class LeadsService {
     return lead;
   }
 
-  async updateStatus(actor: AuthenticatedUser, leadId: string, newStatus: LeadStatus): Promise<Lead> {
+  async updateStatus(actor: AuthenticatedUser, leadId: string, dto: UpdateLeadStatusDto): Promise<Lead> {
+    const { status: newStatus, progressStage, progressStageNote } = dto;
+
     const lead = await this.prisma.lead.findUnique({
       where: { id: leadId },
       include: { assignedTo: { select: { id: true, managerId: true } } },
@@ -208,24 +214,40 @@ export class LeadsService {
       throw new ForbiddenException("You do not have permission to change this lead's status");
     }
 
-    if (lead.status === newStatus) {
+    const isSameStatus = lead.status === newStatus;
+    if (isSameStatus && newStatus !== LeadStatus.IN_PROGRESS) {
       throw new BadRequestException('Lead is already in this status');
+    }
+
+    if (newStatus === LeadStatus.IN_PROGRESS && !progressStage) {
+      throw new BadRequestException('progressStage is required when moving a lead to IN_PROGRESS');
     }
 
     const previousStatus = lead.status;
 
     const updated = await this.prisma.lead.update({
       where: { id: leadId },
-      data: { status: newStatus },
+      data: {
+        status: newStatus,
+        progressStage: newStatus === LeadStatus.IN_PROGRESS ? progressStage : null,
+        progressStageNote: newStatus === LeadStatus.IN_PROGRESS ? progressStageNote ?? null : null,
+      },
     });
+
+    const stageNote =
+      newStatus === LeadStatus.IN_PROGRESS
+        ? ` (stage: ${progressStage === LeadProgressStage.OTHER ? progressStageNote : progressStage})`
+        : '';
 
     await this.prisma.leadActivityLog.create({
       data: {
         leadId: lead.id,
         type: LeadActivityType.STATUS_UPDATED,
-        description: `Status changed from ${previousStatus} to ${newStatus} by ${actor.email}`,
+        description: isSameStatus
+          ? `Progress stage updated${stageNote} by ${actor.email}`
+          : `Status changed from ${previousStatus} to ${newStatus}${stageNote} by ${actor.email}`,
         performedById: actor.userId,
-        metadata: { previousStatus, newStatus },
+        metadata: { previousStatus, newStatus, progressStage: progressStage ?? null, progressStageNote: progressStageNote ?? null },
       },
     });
 

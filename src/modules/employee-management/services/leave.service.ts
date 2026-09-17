@@ -2,24 +2,12 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import { AttendanceMarkedBy, AttendanceStatus, LeaveRequest, LeaveStatus, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import { businessDateOnly, businessDaysBetween } from '../../../common/utils/business-date.util';
 import { ApplyLeaveDto } from '../dto/apply-leave.dto';
 import { ReviewLeaveDto } from '../dto/review-leave.dto';
 
-function startOfDay(input: Date | string): Date {
-  const d = new Date(input);
-  d.setHours(0, 0, 0, 0);
-  return d;
-}
-
-function eachDateInclusive(start: Date, end: Date): Date[] {
-  const dates: Date[] = [];
-  const cursor = new Date(start);
-  while (cursor.getTime() <= end.getTime()) {
-    dates.push(new Date(cursor));
-    cursor.setDate(cursor.getDate() + 1);
-  }
-  return dates;
-}
+const startOfDay = businessDateOnly;
+const eachDateInclusive = businessDaysBetween;
 
 @Injectable()
 export class LeaveService {

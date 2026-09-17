@@ -38,4 +38,19 @@ export class CreateLeadManualDto {
   @IsOptional()
   @IsString()
   assignedToId?: string;
+
+  @ApiProperty({ required: false, example: 'Suresh Mehta', description: 'Name of the person who referred this lead in' })
+  @IsOptional()
+  @IsString()
+  referredByName?: string;
+
+  @ApiProperty({ required: false, example: 'suresh.mehta@example.com' })
+  @IsOptional()
+  @IsEmail()
+  referredByEmail?: string;
+
+  @ApiProperty({ required: false, example: '+919876500000' })
+  @IsOptional()
+  @Matches(/^\+?[0-9]{7,15}$/, { message: 'referredByPhone must be a valid phone number' })
+  referredByPhone?: string;
 }

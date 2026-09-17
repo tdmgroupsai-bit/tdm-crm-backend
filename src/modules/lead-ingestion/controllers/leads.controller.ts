@@ -102,7 +102,7 @@ export class LeadsController {
   @ApiBearerAuth('access-token')
   @ApiOperation({ summary: "Change a lead's status (the assignee, their manager, or an admin/super admin)" })
   updateStatus(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: UpdateLeadStatusDto) {
-    return this.leadsService.updateStatus(actor, id, dto.status);
+    return this.leadsService.updateStatus(actor, id, dto);
   }
 
   @Get()

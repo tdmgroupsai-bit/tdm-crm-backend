@@ -7,6 +7,9 @@ import { LeadIngestionModule } from './modules/lead-ingestion/lead-ingestion.mod
 import { EmployeeManagementModule } from './modules/employee-management/employee-management.module';
 import { PlatformIntegrationModule } from './modules/platform_IntegrationModule/platform-integration.module';
 import { LeadAllocationAdminModule } from './modules/lead-allocation-admin/lead-allocation-admin.module';
+import { WhatsAppIntegrationModule } from './modules/whatsapp-integration/whatsapp-integration.module';
+import { TasksModule } from './modules/tasks/tasks.module';
+import { NotificationsModule } from './modules/notifications/notifications.module';
 
 @Module({
   imports: [
@@ -18,6 +21,9 @@ import { LeadAllocationAdminModule } from './modules/lead-allocation-admin/lead-
     PlatformIntegrationModule,
     EmployeeManagementModule,
     LeadAllocationAdminModule,
+    WhatsAppIntegrationModule,
+    TasksModule,
+    NotificationsModule,
   ],
 })
 export class AppModule {}

@@ -3,18 +3,12 @@ import { Cron } from '@nestjs/schedule';
 import { Attendance, AttendanceMarkedBy, AttendanceStatus, LeaveStatus, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import { BUSINESS_TIMEZONE, businessDateOnly, businessStartOfMonth } from '../../../common/utils/business-date.util';
 import { CheckInDto } from '../dto/check-in.dto';
 import { AttendanceRangeQueryDto } from '../dto/attendance-range-query.dto';
 
-function startOfDay(input: Date | string = new Date()): Date {
-  const d = new Date(input);
-  d.setHours(0, 0, 0, 0);
-  return d;
-}
-
-function startOfMonth(input: Date = new Date()): Date {
-  return new Date(input.getFullYear(), input.getMonth(), 1);
-}
+const startOfDay = businessDateOnly;
+const startOfMonth = businessStartOfMonth;
 
 @Injectable()
 export class AttendanceService {
@@ -40,8 +34,26 @@ export class AttendanceService {
     const existing = await this.prisma.attendance.findUnique({
       where: { userId_date: { userId: actor.userId, date: today } },
     });
-    if (existing) {
+    if (existing?.checkInAt) {
       throw new ConflictException('You have already checked in for today');
+    }
+
+    // A record can already exist without a real check-in — e.g. a
+    // Manager/System placeholder (ON_LEAVE reviewal, or an absentee-cron
+    // artifact) — in which case the employee should still be able to check
+    // in over it rather than being blocked by ConflictException.
+    if (existing) {
+      return this.prisma.attendance.update({
+        where: { id: existing.id },
+        data: {
+          status: dto.dayType,
+          markedBy: AttendanceMarkedBy.EMPLOYEE,
+          checkInAt: new Date(),
+          checkOutAt: null,
+          leaveRequestId: null,
+          notes: dto.notes,
+        },
+      });
     }
 
     return this.prisma.attendance.create({
@@ -63,7 +75,7 @@ export class AttendanceService {
     const existing = await this.prisma.attendance.findUnique({
       where: { userId_date: { userId: actor.userId, date: today } },
     });
-    if (!existing) {
+    if (!existing?.checkInAt) {
       throw new BadRequestException('You have not checked in today yet');
     }
     if (existing.checkOutAt) {
@@ -198,7 +210,7 @@ export class AttendanceService {
    * that just ended, and no approved leave covering it, is marked ABSENT.
    * This is what makes "not checked in" mean something instead of silence.
    */
-  @Cron('55 23 * * *')
+  @Cron('55 23 * * *', { timeZone: BUSINESS_TIMEZONE })
   async markAbsenteesForToday(): Promise<void> {
     const today = startOfDay();
 

@@ -88,6 +88,57 @@ enum LeadActivityType {
   NOTE_ADDED
 }
 
+// Free-text "what stage is this in-progress lead at" — set when a lead is
+// moved to IN_PROGRESS so the timeline shows more than just the status name.
+enum LeadProgressStage {
+  CONTACTED
+  FOLLOW_UP_SENT
+  NEGOTIATION
+  SITE_VISIT_SCHEDULED
+  DOCUMENTATION_PENDING
+  AWAITING_DECISION
+  OTHER
+}
+
+// What an employee actually did today — logged by the employee themself,
+// visible to their Manager/Admin for day-to-day activity tracking.
+enum EmployeeActivityType {
+  CALL
+  WHATSAPP
+  MEETING
+  SITE_VISIT
+  TRAVEL
+  FOLLOW_UP
+  NOTE
+  DOCUMENTATION
+  PAYMENT
+  PROPERTY_VISIT
+  MARKETING
+  REPORTING
+  INTERNAL_MEETING
+  TRAINING
+  OTHER
+}
+
+enum TaskType {
+  FOLLOW_UP
+  SITE_VISIT
+  CALL
+  MEETING
+  OTHER
+}
+
+enum TaskStatus {
+  PENDING
+  COMPLETED
+  CANCELLED
+}
+
+enum NotificationType {
+  TASK_REMINDER
+  GENERIC
+}
+
 enum UserAuditAction {
   ADMIN_CREATED
   ADMIN_DELETED
@@ -148,6 +199,26 @@ enum TargetMetric {
   CONVERSIONS
 }
 
+enum WhatsAppIntegrationStatus {
+  PENDING
+  CONNECTED
+  FAILED
+  DISABLED
+}
+
+enum WhatsAppMessageDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum WhatsAppMessageStatus {
+  QUEUED
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
 model Organization {
   id   String @id @default(uuid())
   name String
@@ -182,6 +253,13 @@ model Organization {
   attendances          Attendance[]
   leaveRequests        LeaveRequest[]
   targets              Target[]
+
+  whatsappIntegration WhatsAppIntegration?
+  whatsappMessages    WhatsAppMessage[]
+
+  employeeActivities EmployeeActivity[]
+  tasks              Task[]
+  notifications      Notification[]
 
   @@map("organizations")
 }
@@ -255,6 +333,13 @@ model User {
   leaveReviews  LeaveRequest[] @relation("LeaveReviewer")
   targets       Target[]       @relation("TargetEmployee")
   targetsSet    Target[]       @relation("TargetSetBy")
+
+  whatsappMessagesSent WhatsAppMessage[] @relation("WhatsAppMessageSentBy")
+
+  employeeActivities EmployeeActivity[]
+  tasksOwned         Task[]             @relation("TaskOwner")
+  tasksCreated       Task[]             @relation("TaskCreatedBy")
+  notifications      Notification[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -361,7 +446,22 @@ model Lead {
   assignedTo   User?     @relation("LeadAssignee", fields: [assignedToId], references: [id])
   assignedAt   DateTime?
 
-  activityLogs LeadActivityLog[]
+  // Manual-entry referral capture: who referred this lead in (not the
+  // channel/LeadSource — a person's contact details), so the lead can be
+  // traced back to the referrer on the detail page.
+  referredByName  String?
+  referredByEmail String?
+  referredByPhone String?
+
+  // Set when status moves to IN_PROGRESS — which stage of progress the lead
+  // is actually at, beyond just the status enum.
+  progressStage     LeadProgressStage?
+  progressStageNote String?
+
+  activityLogs       LeadActivityLog[]
+  whatsappMessages   WhatsAppMessage[]
+  employeeActivities EmployeeActivity[]
+  tasks              Task[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -524,7 +624,7 @@ model Attendance {
   userId String
   user   User   @relation("AttendanceUser", fields: [userId], references: [id])
 
-  date   DateTime          @db.Date
+  date   DateTime         @db.Date
   status AttendanceStatus
 
   markedBy   AttendanceMarkedBy @default(EMPLOYEE)
@@ -568,4 +668,205 @@ model Target {
   @@unique([userId, periodYear, periodMonth])
   @@index([organizationId, periodYear, periodMonth])
   @@map("targets")
+}
+
+// One connected WhatsApp Business Account (WABA) + phone number per
+// organization. Mirrors PlatformIntegration's webhook-token pattern, but
+// carries actual Meta API credentials (accessToken, encrypted at rest) since
+// this integration also sends messages, not just receives webhooks.
+model WhatsAppIntegration {
+  id             String       @id @default(uuid())
+  organizationId String       @unique
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  wabaId             String
+  phoneNumberId      String
+  displayPhoneNumber String?
+  businessName       String?
+  businessManagerId  String?
+
+  // AES-256-GCM ciphertext (iv + authTag + ciphertext, base64), never
+  // returned by any API response. See EncryptionService.
+  accessTokenEncrypted String
+
+  // Unique per-org path segment for the webhook URL — an opaque random
+  // token, not the organizationId itself, so the callback URL alone can't
+  // be used to enumerate/target a specific org.
+  webhookSlug String @unique @default(uuid())
+  // Pasted into Meta's webhook config screen; Meta echoes it back on the
+  // GET verification handshake so we can confirm the callback is genuine.
+  verifyToken String @default(uuid())
+
+  status     WhatsAppIntegrationStatus @default(PENDING)
+  verifiedAt DateTime?
+  lastError  String?
+
+  lastInboundAt  DateTime?
+  lastOutboundAt DateTime?
+
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  messages WhatsAppMessage[]
+
+  @@map("whatsapp_integrations")
+}
+
+// Full inbound/outbound WhatsApp message log, tied to the Lead it belongs
+// to. Powers the chat UI on the lead detail screen and the 24-hour
+// customer-service-window check before sending free-form replies.
+model WhatsAppMessage {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  integrationId String
+  integration   WhatsAppIntegration @relation(fields: [integrationId], references: [id])
+
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id])
+
+  // Meta's message id — used to dedupe inbound webhook retries and to
+  // correlate later status callbacks (sent/delivered/read/failed) back to
+  // this row.
+  waMessageId String? @unique
+
+  direction WhatsAppMessageDirection
+  fromPhone String
+  toPhone   String
+
+  // "text" | "image" | "document" | "audio" | "video" | "location" | "sticker" | ...
+  messageType   String  @default("text")
+  textBody      String?
+  mediaId       String?
+  mediaMimeType String?
+
+  status       WhatsAppMessageStatus @default(SENT)
+  errorCode    String?
+  errorMessage String?
+
+  // Set for OUTBOUND messages sent by a CRM user from the chat UI; null for
+  // INBOUND and for any future automated/template sends.
+  sentByUserId String?
+  sentByUser   User?   @relation("WhatsAppMessageSentBy", fields: [sentByUserId], references: [id])
+
+  waTimestamp DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([organizationId, leadId])
+  @@index([leadId, createdAt])
+  @@index([integrationId])
+  @@map("whatsapp_messages")
+}
+
+// One "what did I do today" entry, logged by the employee themselves after
+// check-in. Powers the Manager/Admin activity-tracking views on top of
+// Attendance (which only records presence, not what was actually done).
+model EmployeeActivity {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id])
+
+  type        EmployeeActivityType
+  description String?
+
+  leadId String?
+  lead   Lead?   @relation(fields: [leadId], references: [id])
+
+  occurredAt DateTime @default(now())
+  createdAt  DateTime @default(now())
+
+  @@index([organizationId, occurredAt])
+  @@index([userId, occurredAt])
+  @@index([leadId])
+  @@map("employee_activities")
+}
+
+// A personal to-do item, optionally tied to a specific lead (e.g. "Follow up
+// with Rahul tomorrow at 4pm"). Owned by one user; reminders are driven by
+// TaskReminder rows generated from `dueAt` + the chosen offsets.
+model Task {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  userId String
+  user   User   @relation("TaskOwner", fields: [userId], references: [id])
+
+  title       String
+  description String?
+  taskType    TaskType?
+  dueAt       DateTime?
+
+  leadId String?
+  lead   Lead?   @relation(fields: [leadId], references: [id])
+
+  status      TaskStatus @default(PENDING)
+  completedAt DateTime?
+
+  createdById String
+  createdBy   User   @relation("TaskCreatedBy", fields: [createdById], references: [id])
+
+  reminders     TaskReminder[]
+  notifications Notification[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId])
+  @@index([userId, status, dueAt])
+  @@index([leadId])
+  @@map("tasks")
+}
+
+// One scheduled reminder for a Task, fired by NotificationsService's cron
+// job once `remindAt` has passed. A Task with dueAt set gets one of these
+// per offset in its reminder configuration (defaults: 1 day + 6 hours
+// before due; the employee can add/remove custom offsets).
+model TaskReminder {
+  id     String @id @default(uuid())
+  taskId String
+  task   Task   @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  offsetMinutes Int
+  remindAt      DateTime
+  firedAt       DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@index([remindAt, firedAt])
+  @@index([taskId])
+  @@map("task_reminders")
+}
+
+// In-app notification shown to a user — today only TASK_REMINDER (created by
+// the cron job in NotificationsService when a TaskReminder fires), but kept
+// generic (GENERIC type) for any future non-task notification.
+model Notification {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id])
+
+  type    NotificationType @default(TASK_REMINDER)
+  title   String
+  message String
+
+  taskId String?
+  task   Task?   @relation(fields: [taskId], references: [id], onDelete: SetNull)
+
+  isRead Boolean @default(false)
+
+  createdAt DateTime @default(now())
+
+  @@index([userId, isRead, createdAt])
+  @@index([taskId])
+  @@map("notifications")
 }
