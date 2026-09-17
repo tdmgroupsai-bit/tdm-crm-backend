@@ -75,13 +75,29 @@ export class AuthService {
     return value * unitMs[unit];
   }
 
+  /**
+   * Standard workspace login. SUPER_ADMIN accounts are deliberately excluded here —
+   * they may only authenticate through `superAdminLogin` (the hidden portal), even
+   * with valid credentials, so the public /login page can never seat a super admin.
+   */
   async login(dto: LoginDto): Promise<TokenPair & { user: Partial<User> }> {
-    console.log('Login attempt for email:-------------------------------------', dto.email); // add this
+    return this.authenticate(dto, (role) => role !== UserRole.SUPER_ADMIN);
+  }
+
+  /** Super admin portal login — only SUPER_ADMIN accounts may authenticate here. */
+  async superAdminLogin(dto: LoginDto): Promise<TokenPair & { user: Partial<User> }> {
+    return this.authenticate(dto, (role) => role === UserRole.SUPER_ADMIN);
+  }
+
+  private async authenticate(
+    dto: LoginDto,
+    isRoleAllowed: (role: UserRole) => boolean,
+  ): Promise<TokenPair & { user: Partial<User> }> {
     const user = await this.prisma.user.findFirst({
       where: { email: dto.email.toLowerCase(), isActive: true },
     });
 
-    if (!user) {
+    if (!user || !isRoleAllowed(user.role)) {
       throw new UnauthorizedException('Invalid email or password');
     }
 

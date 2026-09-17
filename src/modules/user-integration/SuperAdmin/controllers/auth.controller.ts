@@ -16,6 +16,13 @@ export class AuthController {
     return this.authService.login(dto);
   }
 
+  @Post('super-admin/login')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Super admin portal login — SUPER_ADMIN accounts only, unreachable from the public login form' })
+  superAdminLogin(@Body() dto: LoginDto) {
+    return this.authService.superAdminLogin(dto);
+  }
+
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Rotate a refresh token for a new access + refresh token pair' })
