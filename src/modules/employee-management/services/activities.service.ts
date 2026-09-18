@@ -2,8 +2,15 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import { EmployeeActivity, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
-import { businessDateOnly, businessDayEndInstant, businessDayStartInstant } from '../../../common/utils/business-date.util';
+import {
+  businessDateOnly,
+  businessDaysBetween,
+  businessDayEndInstant,
+  businessDayStartInstant,
+} from '../../../common/utils/business-date.util';
 import { LogActivityDto } from '../dto/log-activity.dto';
+
+const MAX_REPORT_RANGE_DAYS = 366;
 
 const startOfDay = businessDayStartInstant;
 const endOfDay = businessDayEndInstant;
@@ -119,6 +126,78 @@ export class ActivitiesService {
       managerId: member.managerId,
       activities: byUserId.get(member.id) ?? [],
     }));
+  }
+
+  /**
+   * Day-by-day report of attendance + logged activity for one employee over
+   * an arbitrary date range — the data source for the Daily/Weekly/Monthly
+   * employee report. Weekly/monthly rollups are computed client-side from
+   * this same per-day list so the aggregation logic lives in one place.
+   */
+  async getReport(actor: AuthenticatedUser, employeeId: string | undefined, fromStr: string, toStr: string) {
+    const targetId = employeeId ?? actor.userId;
+
+    const employee = await this.prisma.user.findUnique({
+      where: { id: targetId },
+      select: { id: true, firstName: true, lastName: true, role: true, managerId: true, organizationId: true },
+    });
+    if (!employee || employee.organizationId !== actor.organizationId) {
+      throw new NotFoundException('Employee not found');
+    }
+
+    const isSelf = employee.id === actor.userId;
+    const isPrivilegedViewer = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
+    const isManagerOfEmployee = actor.role === UserRole.MANAGER && employee.managerId === actor.userId;
+    if (!isSelf && !isPrivilegedViewer && !isManagerOfEmployee) {
+      throw new ForbiddenException('You do not have permission to view this employee report');
+    }
+
+    const from = businessDateOnly(fromStr);
+    const to = businessDateOnly(toStr);
+    if (from.getTime() > to.getTime()) {
+      throw new BadRequestException('`from` must be on or before `to`');
+    }
+    const spanDays = Math.round((to.getTime() - from.getTime()) / 86_400_000) + 1;
+    if (spanDays > MAX_REPORT_RANGE_DAYS) {
+      throw new BadRequestException(`Date range cannot exceed ${MAX_REPORT_RANGE_DAYS} days`);
+    }
+
+    const [attendances, activities] = await Promise.all([
+      this.prisma.attendance.findMany({ where: { userId: targetId, date: { gte: from, lte: to } } }),
+      this.prisma.employeeActivity.findMany({
+        where: { userId: targetId, occurredAt: { gte: businessDayStartInstant(from), lte: businessDayEndInstant(to) } },
+        include: { lead: { select: { id: true, fullName: true } } },
+        orderBy: { occurredAt: 'asc' },
+      }),
+    ]);
+
+    const attendanceByDay = new Map(attendances.map((a) => [a.date.toISOString(), a]));
+    const activitiesByDay = new Map<string, typeof activities>();
+    for (const activity of activities) {
+      const key = businessDateOnly(activity.occurredAt).toISOString();
+      const list = activitiesByDay.get(key) ?? [];
+      list.push(activity);
+      activitiesByDay.set(key, list);
+    }
+
+    const days = businessDaysBetween(from, to).map((date) => {
+      const key = date.toISOString();
+      const attendance = attendanceByDay.get(key);
+      return {
+        date: key,
+        attendance: attendance
+          ? { status: attendance.status, checkInAt: attendance.checkInAt, checkOutAt: attendance.checkOutAt }
+          : null,
+        activities: activitiesByDay.get(key) ?? [],
+      };
+    });
+
+    return {
+      employee: { id: employee.id, fullName: `${employee.firstName} ${employee.lastName}`, role: employee.role },
+      from: from.toISOString(),
+      to: to.toISOString(),
+      days,
+    };
   }
 
   private async getForUser(userId: string, dateStr?: string) {

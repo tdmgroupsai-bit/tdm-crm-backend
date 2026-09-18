@@ -7,6 +7,7 @@ import { Roles } from '../../../common/decorators/roles.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { ActivitiesService } from '../services/activities.service';
 import { LogActivityDto } from '../dto/log-activity.dto';
+import { ActivityReportQueryDto } from '../dto/activity-report-query.dto';
 
 @ApiTags('activities')
 @ApiBearerAuth('access-token')
@@ -42,6 +43,15 @@ export class ActivitiesController {
   @ApiOperation({ summary: 'Org-wide activity rollup for a single day (Admin/Super Admin only)' })
   getOrg(@CurrentUser() actor: AuthenticatedUser, @Query('date') date?: string) {
     return this.activitiesService.getOrgForDate(actor, date);
+  }
+
+  @Get('report')
+  @ApiOperation({
+    summary:
+      'Day-by-day attendance + activity report for one employee over a date range (self, their Manager, or Admin) — the source for the Daily/Weekly/Monthly employee report',
+  })
+  getReport(@CurrentUser() actor: AuthenticatedUser, @Query() query: ActivityReportQueryDto) {
+    return this.activitiesService.getReport(actor, query.employeeId, query.from, query.to);
   }
 
   @Get(':employeeId')
