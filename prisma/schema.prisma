@@ -134,8 +134,19 @@ enum TaskStatus {
   CANCELLED
 }
 
+// Declaration order matters: it defines the native Postgres enum ordinal, so
+// `orderBy: { priority: 'desc' }` naturally sorts TOP_PRIORITY first without
+// a separate numeric rank column.
+enum TaskPriority {
+  NORMAL
+  URGENT
+  VERY_URGENT
+  TOP_PRIORITY
+}
+
 enum NotificationType {
   TASK_REMINDER
+  TASK_ASSIGNED
   GENERIC
 }
 
@@ -801,6 +812,7 @@ model Task {
   title       String
   description String?
   taskType    TaskType?
+  priority    TaskPriority @default(NORMAL)
   dueAt       DateTime?
 
   leadId String?
@@ -809,6 +821,9 @@ model Task {
   status      TaskStatus @default(PENDING)
   completedAt DateTime?
 
+  // Who created/assigned this task. Equal to `userId` for a self-created
+  // personal to-do; different from `userId` when a Manager/Admin assigns the
+  // task to one of their team members (see TasksService.resolveAssignee).
   createdById String
   createdBy   User   @relation("TaskCreatedBy", fields: [createdById], references: [id])
 
@@ -820,6 +835,7 @@ model Task {
 
   @@index([organizationId])
   @@index([userId, status, dueAt])
+  @@index([createdById, userId])
   @@index([leadId])
   @@map("tasks")
 }

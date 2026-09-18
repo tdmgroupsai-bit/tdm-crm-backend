@@ -21,9 +21,15 @@ export class TasksController {
   }
 
   @Get('me')
-  @ApiOperation({ summary: "List the caller's own tasks" })
+  @ApiOperation({ summary: "List the caller's own tasks (personal + assigned to them), optionally filtered by source" })
   findMine(@CurrentUser() actor: AuthenticatedUser, @Query() query: TaskQueryDto) {
     return this.tasksService.findMine(actor, query);
+  }
+
+  @Get('assigned-by-me')
+  @ApiOperation({ summary: 'List tasks the caller has assigned to other users (Manager/Admin delegation view)' })
+  findAssignedByMe(@CurrentUser() actor: AuthenticatedUser, @Query() query: TaskQueryDto) {
+    return this.tasksService.findAssignedByMe(actor, query);
   }
 
   @Get(':id')
