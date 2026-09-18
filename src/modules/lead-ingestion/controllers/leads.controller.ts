@@ -114,6 +114,14 @@ export class LeadsController {
     return this.leadsService.updateFollowUp(actor, id, dto);
   }
 
+  @Get('team-performance')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: 'Per-executive lead volume, visit/booking activity, and conversion rates (Manager/Admin/Super Admin only)' })
+  getTeamPerformance(@CurrentUser() actor: AuthenticatedUser) {
+    return this.leadsService.getTeamPerformance(actor);
+  }
+
   @Get()
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('access-token')

@@ -311,4 +311,85 @@ export class LeadsService {
 
     return updated;
   }
+
+  /**
+   * One row per sales executive: lead volume, visit/booking activity, and
+   * conversion rates, computed from the Lead follow-up/sheet fields.
+   * Managers see only their own direct reports; Admins/Super Admins see the
+   * whole organization.
+   */
+  async getTeamPerformance(actor: AuthenticatedUser) {
+    if (!([UserRole.MANAGER, UserRole.ADMIN, UserRole.SUPER_ADMIN] as UserRole[]).includes(actor.role)) {
+      throw new ForbiddenException('Only Managers, Admins, or Super Admins can view team performance');
+    }
+
+    const executives = await this.prisma.user.findMany({
+      where: {
+        organizationId: actor.organizationId,
+        isActive: true,
+        isDeleted: false,
+        role: { in: [UserRole.PRESALES, UserRole.POSTSALES, UserRole.AGENT] },
+        ...(actor.role === UserRole.MANAGER ? { managerId: actor.userId } : {}),
+      },
+      select: { id: true, firstName: true, lastName: true, role: true },
+      orderBy: { firstName: 'asc' },
+    });
+
+    if (executives.length === 0) {
+      return [];
+    }
+
+    const leads = await this.prisma.lead.findMany({
+      where: { organizationId: actor.organizationId, assignedToId: { in: executives.map((e) => e.id) } },
+      select: {
+        assignedToId: true,
+        status: true,
+        leadTemperature: true,
+        visitStatus: true,
+        bookingStatus: true,
+        bookingValue: true,
+        nextFollowUpAt: true,
+      },
+    });
+
+    const byExecutive = new Map<string, typeof leads>();
+    for (const lead of leads) {
+      const list = byExecutive.get(lead.assignedToId!) ?? [];
+      list.push(lead);
+      byExecutive.set(lead.assignedToId!, list);
+    }
+
+    const now = new Date();
+    const openStatuses: LeadStatus[] = [LeadStatus.NEW, LeadStatus.ASSIGNED, LeadStatus.IN_PROGRESS];
+    const round1 = (n: number) => Math.round(n * 10) / 10;
+
+    return executives.map((exec) => {
+      const list = byExecutive.get(exec.id) ?? [];
+      const totalLeads = list.length;
+      const hotLeads = list.filter((l) => l.leadTemperature === 'HOT').length;
+      const visitsPlanned = list.filter((l) => l.visitStatus && l.visitStatus !== 'NOT_SCHEDULED').length;
+      const visitsDone = list.filter((l) => l.visitStatus === 'DONE').length;
+      const bookedLeads = list.filter((l) => l.bookingStatus === 'BOOKED');
+      const bookings = bookedLeads.length;
+      const bookingValue = bookedLeads.reduce((sum, l) => sum + Number(l.bookingValue ?? 0), 0);
+      const overdueFollowUps = list.filter(
+        (l) => l.nextFollowUpAt && l.nextFollowUpAt.getTime() < now.getTime() && openStatuses.includes(l.status),
+      ).length;
+
+      return {
+        userId: exec.id,
+        fullName: `${exec.firstName} ${exec.lastName}`,
+        role: exec.role,
+        totalLeads,
+        hotLeads,
+        visitsPlanned,
+        visitsDone,
+        bookings,
+        bookingValue,
+        overdueFollowUps,
+        visitConversionPct: visitsPlanned > 0 ? round1((visitsDone / visitsPlanned) * 100) : 0,
+        leadToBookingPct: totalLeads > 0 ? round1((bookings / totalLeads) * 100) : 0,
+      };
+    });
+  }
 }
