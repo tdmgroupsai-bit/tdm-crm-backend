@@ -1,0 +1,84 @@
+import { ApiProperty } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
+import { IsDateString, IsEnum, IsInt, IsNumber, IsOptional, IsString, Max, Min } from 'class-validator';
+import { BookingStatus, LeadPurpose, LeadTemperature, VisitStatus } from '@prisma/client';
+
+/**
+ * Everything the assigned employee (or their Manager/Admin) tracks about
+ * ongoing contact with a lead — surfaced both on the lead detail page
+ * ("Follow-Up Management") and as columns on the Excel-style Lead Sheet.
+ * All fields optional: callers PATCH only what changed.
+ */
+export class UpdateLeadFollowUpDto {
+  @ApiProperty({ required: false, example: '2026-09-18T10:30:00.000Z' })
+  @IsOptional()
+  @IsDateString()
+  lastContactedAt?: string;
+
+  @ApiProperty({ required: false, example: '2026-09-22T10:30:00.000Z' })
+  @IsOptional()
+  @IsDateString()
+  nextFollowUpAt?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsDateString()
+  siteVisitDate?: string;
+
+  @ApiProperty({ enum: VisitStatus, required: false })
+  @IsOptional()
+  @IsEnum(VisitStatus)
+  visitStatus?: VisitStatus;
+
+  @ApiProperty({ enum: LeadTemperature, required: false })
+  @IsOptional()
+  @IsEnum(LeadTemperature)
+  leadTemperature?: LeadTemperature;
+
+  @ApiProperty({ enum: LeadPurpose, required: false })
+  @IsOptional()
+  @IsEnum(LeadPurpose)
+  purpose?: LeadPurpose;
+
+  @ApiProperty({ required: false, description: 'Plot size in sq ft' })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  plotSizeSqFt?: number;
+
+  @ApiProperty({ required: false, description: "The customer's main objection so far" })
+  @IsOptional()
+  @IsString()
+  mainObjection?: string;
+
+  @ApiProperty({ required: false, minimum: 0, maximum: 100 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(100)
+  bookingProbability?: number;
+
+  @ApiProperty({ enum: BookingStatus, required: false })
+  @IsOptional()
+  @IsEnum(BookingStatus)
+  bookingStatus?: BookingStatus;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  bookingValue?: number;
+
+  @ApiProperty({ required: false, description: 'Why the lead was lost, or why it is being nurtured instead' })
+  @IsOptional()
+  @IsString()
+  lostNurtureReason?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  remarks?: string;
+}

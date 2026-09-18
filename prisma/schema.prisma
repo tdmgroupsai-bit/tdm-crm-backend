@@ -100,6 +100,33 @@ enum LeadProgressStage {
   OTHER
 }
 
+enum LeadTemperature {
+  HOT
+  WARM
+  COLD
+}
+
+enum LeadPurpose {
+  SELF_USE
+  INVESTMENT
+  RENTAL
+  OTHER
+}
+
+enum VisitStatus {
+  NOT_SCHEDULED
+  SCHEDULED
+  DONE
+  CANCELLED
+  RESCHEDULED
+}
+
+enum BookingStatus {
+  NOT_BOOKED
+  BOOKED
+  CANCELLED
+}
+
 // What an employee actually did today — logged by the employee themself,
 // visible to their Manager/Admin for day-to-day activity tracking.
 enum EmployeeActivityType {
@@ -469,6 +496,26 @@ model Lead {
   progressStage     LeadProgressStage?
   progressStageNote String?
 
+  // Human-friendly sequential id ("LD-000123" in the UI) for the Excel-style
+  // lead sheet — the UUID `id` above stays the primary/foreign key.
+  leadNumber Int @unique @default(autoincrement())
+
+  plotSizeSqFt Float?
+  purpose      LeadPurpose?
+
+  // --- Follow-up management (set by the assigned employee) ---
+  leadTemperature    LeadTemperature?
+  lastContactedAt    DateTime?
+  nextFollowUpAt     DateTime?
+  siteVisitDate      DateTime?
+  visitStatus        VisitStatus?      @default(NOT_SCHEDULED)
+  mainObjection      String?
+  bookingProbability Int? // 0-100
+  bookingStatus      BookingStatus?    @default(NOT_BOOKED)
+  bookingValue       Decimal?          @db.Decimal(14, 2)
+  lostNurtureReason  String?
+  remarks            String?
+
   activityLogs       LeadActivityLog[]
   whatsappMessages   WhatsAppMessage[]
   employeeActivities EmployeeActivity[]
@@ -482,6 +529,7 @@ model Lead {
   @@index([assignedToId, status])
   @@index([organizationId, assignedToId, status])
   @@index([projectId, status])
+  @@index([organizationId, nextFollowUpAt])
   @@map("leads")
 }
 

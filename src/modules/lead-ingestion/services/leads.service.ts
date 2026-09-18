@@ -11,6 +11,7 @@ import { AuthenticatedUser } from '../../../common/decorators/current-user.decor
 import { CreateLeadManualDto } from '../dto/create-lead-manual.dto';
 import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
+import { UpdateLeadFollowUpDto } from '../dto/update-lead-followup.dto';
 import { LeadAllocationService } from './lead-allocation.service';
 
 @Injectable()
@@ -174,6 +175,7 @@ export class LeadsService {
       },
       include: {
         assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
+        project: { select: { id: true, name: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -185,6 +187,7 @@ export class LeadsService {
       include: {
         activityLogs: { orderBy: { createdAt: 'desc' } },
         assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
+        project: { select: { id: true, name: true } },
       },
     });
 
@@ -248,6 +251,61 @@ export class LeadsService {
           : `Status changed from ${previousStatus} to ${newStatus}${stageNote} by ${actor.email}`,
         performedById: actor.userId,
         metadata: { previousStatus, newStatus, progressStage: progressStage ?? null, progressStageNote: progressStageNote ?? null },
+      },
+    });
+
+    return updated;
+  }
+
+  /**
+   * Updates follow-up tracking fields (last contact, next follow-up, site
+   * visit, booking probability/value, objections, etc). Same access rule as
+   * `updateStatus`: the lead's assignee, their Manager, or an Admin/Super
+   * Admin.
+   */
+  async updateFollowUp(actor: AuthenticatedUser, leadId: string, dto: UpdateLeadFollowUpDto): Promise<Lead> {
+    const lead = await this.prisma.lead.findUnique({
+      where: { id: leadId },
+      include: { assignedTo: { select: { id: true, managerId: true } } },
+    });
+    if (!lead || lead.organizationId !== actor.organizationId) {
+      throw new NotFoundException('Lead not found');
+    }
+
+    const isOwnLead = lead.assignedToId === actor.userId;
+    const isManagerOfAssignee = actor.role === UserRole.MANAGER && lead.assignedTo?.managerId === actor.userId;
+    const isPrivileged = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
+
+    if (!isOwnLead && !isManagerOfAssignee && !isPrivileged) {
+      throw new ForbiddenException("You do not have permission to update this lead's follow-up details");
+    }
+
+    const updated = await this.prisma.lead.update({
+      where: { id: leadId },
+      data: {
+        lastContactedAt: dto.lastContactedAt !== undefined ? new Date(dto.lastContactedAt) : undefined,
+        nextFollowUpAt: dto.nextFollowUpAt !== undefined ? new Date(dto.nextFollowUpAt) : undefined,
+        siteVisitDate: dto.siteVisitDate !== undefined ? new Date(dto.siteVisitDate) : undefined,
+        visitStatus: dto.visitStatus,
+        leadTemperature: dto.leadTemperature,
+        purpose: dto.purpose,
+        plotSizeSqFt: dto.plotSizeSqFt,
+        mainObjection: dto.mainObjection,
+        bookingProbability: dto.bookingProbability,
+        bookingStatus: dto.bookingStatus,
+        bookingValue: dto.bookingValue,
+        lostNurtureReason: dto.lostNurtureReason,
+        remarks: dto.remarks,
+      },
+    });
+
+    await this.prisma.leadActivityLog.create({
+      data: {
+        leadId: lead.id,
+        type: LeadActivityType.NOTE_ADDED,
+        description: `Follow-up details updated by ${actor.email}`,
+        performedById: actor.userId,
+        metadata: { ...dto },
       },
     });
 
