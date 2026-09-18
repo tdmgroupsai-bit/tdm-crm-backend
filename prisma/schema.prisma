@@ -277,6 +277,11 @@ model Organization {
   leadAllocationMode    LeadAllocationMode @default(ORG_WIDE)
   autoAllocationEnabled Boolean            @default(true)
 
+  // MANUAL: Admin/Manager hand-picks or bulk-shuffles lost leads on demand.
+  // AUTO: the instant a lead is marked LOST it's immediately reassigned to a
+  // different eligible team member (never back to whoever lost it).
+  autoReallocateLostLeads Boolean @default(false)
+
   isDemo Boolean @default(false)
 
   createdAt DateTime @default(now())

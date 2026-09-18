@@ -21,6 +21,7 @@ import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { AssignLeadDto } from '../dto/assign-lead.dto';
 import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
 import { UpdateLeadFollowUpDto } from '../dto/update-lead-followup.dto';
+import { ShuffleLostLeadsDto } from '../dto/shuffle-lost-leads.dto';
 
 // Maps each external portal source to the env var holding its shared webhook secret.
 const PORTAL_SECRET_ENV_KEY: Partial<Record<LeadSource, string>> = {
@@ -112,6 +113,17 @@ export class LeadsController {
   @ApiOperation({ summary: "Update a lead's follow-up tracking details (the assignee, their manager, or an admin/super admin)" })
   updateFollowUp(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: UpdateLeadFollowUpDto) {
     return this.leadsService.updateFollowUp(actor, id, dto);
+  }
+
+  @Post('lost/shuffle')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary:
+      'Manually shuffle lost leads to different team members (never back to whoever lost them) — omit leadIds to shuffle every lost lead in scope',
+  })
+  shuffleLostLeads(@CurrentUser() actor: AuthenticatedUser, @Body() dto: ShuffleLostLeadsDto) {
+    return this.leadsService.shuffleLostLeads(actor, dto.leadIds);
   }
 
   @Get('team-performance')

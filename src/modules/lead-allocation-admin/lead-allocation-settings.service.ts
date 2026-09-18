@@ -17,7 +17,7 @@ export class LeadAllocationSettingsService {
   async getSettings(organizationId: string) {
     const organization = await this.prisma.organization.findUnique({
       where: { id: organizationId },
-      select: { leadAllocationMode: true, autoAllocationEnabled: true },
+      select: { leadAllocationMode: true, autoAllocationEnabled: true, autoReallocateLostLeads: true },
     });
 
     if (!organization) {
@@ -27,7 +27,27 @@ export class LeadAllocationSettingsService {
     return {
       mode: organization.leadAllocationMode,
       autoAllocationEnabled: organization.autoAllocationEnabled,
+      autoReallocateLostLeads: organization.autoReallocateLostLeads,
     };
+  }
+
+  async updateLostLeadReallocation(organizationId: string, dto: UpdateAutoAllocationDto) {
+    const organization = await this.prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { id: true },
+    });
+
+    if (!organization) {
+      throw new NotFoundException('Organization not found');
+    }
+
+    const updated = await this.prisma.organization.update({
+      where: { id: organizationId },
+      data: { autoReallocateLostLeads: dto.enabled },
+      select: { autoReallocateLostLeads: true },
+    });
+
+    return { autoReallocateLostLeads: updated.autoReallocateLostLeads };
   }
 
   async updateAutoAllocation(organizationId: string, dto: UpdateAutoAllocationDto) {

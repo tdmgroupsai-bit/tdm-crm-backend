@@ -141,13 +141,17 @@ export class LeadsService {
     }
 
     const wasAssigned = Boolean(lead.assignedToId);
+    // A hand-picked reassignment revives a NEW or LOST lead into the new
+    // owner's active pipeline; any other status (e.g. IN_PROGRESS, CONVERTED)
+    // is left as-is.
+    const revivesStatus = ([LeadStatus.NEW, LeadStatus.LOST] as LeadStatus[]).includes(lead.status);
 
     const updated = await this.prisma.lead.update({
       where: { id: leadId },
       data: {
         assignedToId,
         assignedAt: new Date(),
-        status: lead.status === LeadStatus.NEW ? LeadStatus.ASSIGNED : lead.status,
+        status: revivesStatus ? LeadStatus.ASSIGNED : lead.status,
       },
     });
 
@@ -253,6 +257,19 @@ export class LeadsService {
         metadata: { previousStatus, newStatus, progressStage: progressStage ?? null, progressStageNote: progressStageNote ?? null },
       },
     });
+
+    if (!isSameStatus && newStatus === LeadStatus.LOST && lead.assignedToId) {
+      const organization = await this.prisma.organization.findUnique({
+        where: { id: actor.organizationId },
+        select: { autoReallocateLostLeads: true },
+      });
+      if (organization?.autoReallocateLostLeads) {
+        const reallocated = await this.reallocateLostLead(updated, lead.assignedToId, `auto-shuffle (org setting)`);
+        if (reallocated) {
+          return reallocated;
+        }
+      }
+    }
 
     return updated;
   }
@@ -391,5 +408,70 @@ export class LeadsService {
         leadToBookingPct: totalLeads > 0 ? round1((bookings / totalLeads) * 100) : 0,
       };
     });
+  }
+
+  /**
+   * Bulk "shuffle" action for Manual mode: reassigns the given lost leads (or
+   * every currently-lost lead in scope, if `leadIds` is omitted) to a
+   * different eligible team member each — never back to whoever lost it.
+   * Managers are scoped to leads currently/previously held by their own
+   * direct reports; Admins/Super Admins can shuffle any lost lead in the org.
+   */
+  async shuffleLostLeads(actor: AuthenticatedUser, leadIds?: string[]) {
+    if (!([UserRole.MANAGER, UserRole.ADMIN, UserRole.SUPER_ADMIN] as UserRole[]).includes(actor.role)) {
+      throw new ForbiddenException('Only Managers, Admins, or Super Admins can shuffle lost leads');
+    }
+
+    const lostLeads = await this.prisma.lead.findMany({
+      where: {
+        organizationId: actor.organizationId,
+        status: LeadStatus.LOST,
+        ...(leadIds ? { id: { in: leadIds } } : {}),
+        ...(actor.role === UserRole.MANAGER ? { assignedTo: { managerId: actor.userId } } : {}),
+      },
+      include: { assignedTo: { select: { id: true } } },
+    });
+
+    const results: { leadId: string; reassignedToId: string | null }[] = [];
+    for (const lead of lostLeads) {
+      if (!lead.assignedToId) continue;
+      const reallocated = await this.reallocateLostLead(lead, lead.assignedToId, `manual shuffle by ${actor.email}`);
+      results.push({ leadId: lead.id, reassignedToId: reallocated?.assignedToId ?? null });
+    }
+
+    return {
+      attempted: lostLeads.length,
+      reassigned: results.filter((r) => r.reassignedToId).length,
+      results,
+    };
+  }
+
+  /**
+   * Hands a lost lead to a different eligible team member (excluding
+   * whoever just lost it) and flips it back to ASSIGNED so it re-enters the
+   * new owner's active pipeline. Returns null (leaving the lead LOST) if no
+   * one else is eligible right now.
+   */
+  private async reallocateLostLead(lead: Lead, excludeUserId: string, reason: string): Promise<Lead | null> {
+    const newAssigneeId = await this.allocationService.selectReassignee(lead.organizationId, excludeUserId, lead.projectId);
+    if (!newAssigneeId) {
+      return null;
+    }
+
+    const updated = await this.prisma.lead.update({
+      where: { id: lead.id },
+      data: { assignedToId: newAssigneeId, assignedAt: new Date(), status: LeadStatus.ASSIGNED },
+    });
+
+    await this.prisma.leadActivityLog.create({
+      data: {
+        leadId: lead.id,
+        type: LeadActivityType.REASSIGNED,
+        description: `Lost lead reassigned to a different team member (${reason})`,
+        metadata: { previousAssigneeId: excludeUserId, newAssigneeId, reason },
+      },
+    });
+
+    return updated;
   }
 }

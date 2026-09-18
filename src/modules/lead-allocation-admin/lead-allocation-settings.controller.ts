@@ -58,6 +58,20 @@ export class LeadAllocationSettingsController {
     return this.settingsService.updateAutoAllocation(user.organizationId, dto);
   }
 
+  @Patch('lost-lead-reallocation')
+  @Roles(UserRole.ADMIN)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary:
+      'Toggle lost-lead reallocation: when on, a lead is instantly reassigned to a different team member the moment it is marked LOST; when off (default), Admins/Managers shuffle lost leads manually',
+  })
+  updateLostLeadReallocation(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: UpdateAutoAllocationDto,
+  ) {
+    return this.settingsService.updateLostLeadReallocation(user.organizationId, dto);
+  }
+
   @Post('projects/:projectId/presales')
   @Roles(UserRole.ADMIN, UserRole.MANAGER)
   @ApiBearerAuth('access-token')

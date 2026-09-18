@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { AttendanceStatus, LeadAllocationMode, LeaveStatus, UserRole } from '@prisma/client';
+import { AttendanceStatus, LeadAllocationMode, LeadStatus, LeaveStatus, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 
 function startOfDay(input: Date = new Date()): Date {
@@ -87,6 +87,63 @@ export class LeadAllocationService {
     }
 
     return assigneeId;
+  }
+
+  /**
+   * Picks who a LOST lead should be handed to instead — used by both the
+   * manual "shuffle" action and (when an organization has auto-reallocation
+   * enabled) the instant a lead is marked LOST.
+   *
+   * Deliberately a different strategy from `selectAssignee`'s round robin:
+   * reassignment always excludes whoever just lost the lead, so a persisted
+   * rotation cursor shared with new-lead allocation isn't a good fit (the
+   * excluded user would distort everyone else's turn). Instead this picks
+   * whoever in the eligible pool currently has the fewest open leads, which
+   * both balances load and needs no extra state.
+   *
+   * @returns The chosen user's id, or null if no one else is eligible today.
+   */
+  async selectReassignee(organizationId: string, excludeUserId: string, projectId?: string | null): Promise<string | null> {
+    const organization = await this.prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { leadAllocationMode: true },
+    });
+
+    const wantsProjectPool = organization?.leadAllocationMode === LeadAllocationMode.PROJECT_WISE && !!projectId;
+
+    let eligibleUserIds: string[] = wantsProjectPool ? await this.getProjectPresalesPool(organizationId, projectId!) : [];
+    if (eligibleUserIds.length === 0) {
+      eligibleUserIds = await this.getOrgWidePool(organizationId);
+    }
+    eligibleUserIds = eligibleUserIds.filter((id) => id !== excludeUserId);
+
+    if (eligibleUserIds.length === 0) {
+      this.logger.warn(`No other eligible PRESALES team member to reassign a lost lead to in org ${organizationId}`);
+      return null;
+    }
+
+    const unavailableUserIds = await this.getUnavailableUserIds(eligibleUserIds);
+    const candidates = eligibleUserIds.filter((id) => !unavailableUserIds.has(id));
+    if (candidates.length === 0) {
+      return null;
+    }
+
+    const openLeadCounts = await this.prisma.lead.groupBy({
+      by: ['assignedToId'],
+      where: {
+        organizationId,
+        assignedToId: { in: candidates },
+        status: { in: [LeadStatus.NEW, LeadStatus.ASSIGNED, LeadStatus.IN_PROGRESS] },
+      },
+      _count: { _all: true },
+    });
+    const countByUserId = new Map(openLeadCounts.map((c) => [c.assignedToId as string, c._count._all]));
+
+    return candidates.reduce((least, id) => {
+      const count = countByUserId.get(id) ?? 0;
+      const leastCount = countByUserId.get(least) ?? 0;
+      return count < leastCount ? id : least;
+    });
   }
 
   /**
