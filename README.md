@@ -296,7 +296,7 @@ cd nestjs-crm-backend
 npm install                 # postinstall runs `prisma generate` automatically
 cp .env.example .env        # if present — otherwise create .env with the variables above
 npx prisma migrate dev      # apply migrations to your local database
-npm run prisma:seed         # optional: seed demo org + accounts
+npm run prisma:seed         # optional: builds, then seeds demo org + accounts
 npm run start:dev           # http://localhost:3000, Swagger at /api/docs
 ```
 
