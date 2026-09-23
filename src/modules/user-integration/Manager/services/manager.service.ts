@@ -4,10 +4,13 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
-import { Prisma, User, UserRole } from '@prisma/client';
+import { Prisma, User, UserRole, VerificationTokenType } from '@prisma/client';
 import { PrismaService } from '../../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
+import { MailService } from '../../../mail/mail.service';
+import { VerificationService } from '../../../verification/verification.service';
 import { LeadsService } from '../../../lead-ingestion/services/leads.service';
 import { CreateTeamMemberDto } from '../dto/create-team-member.dto';
 import { UpdateTeamMemberDto } from '../dto/update-team-member.dto';
@@ -16,6 +19,7 @@ import { TeamMemberResponseDto } from '../dto/team-response-dto';
 
 // Roles a manager is allowed to create/see/manage under this module.
 const MANAGEABLE_ROLES: UserRole[] = [UserRole.AGENT, UserRole.PRESALES, UserRole.POSTSALES];
+const SALT_ROUNDS = 12;
 
 type UserWithProjectAssignments = Prisma.UserGetPayload<{
   include: { projectAssignments: { include: { project: true } } };
@@ -26,7 +30,15 @@ export class ManagerService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly leadsService: LeadsService,
+    private readonly configService: ConfigService,
+    private readonly mailService: MailService,
+    private readonly verificationService: VerificationService,
   ) {}
+
+  private buildVerifyUrl(token: string): string {
+    const frontendUrl = this.configService.get<string>('FRONTEND_URL', 'http://localhost:5174');
+    return `${frontendUrl.replace(/\/$/, '')}/verify-email?token=${token}`;
+  }
 
   async createTeamMember(actor: AuthenticatedUser, dto: CreateTeamMemberDto): Promise<TeamMemberResponseDto> {
     const existing = await this.prisma.user.findUnique({
@@ -40,7 +52,7 @@ export class ManagerService {
       await this.assertProjectsBelongToOrg(actor.organizationId, dto.projectIds);
     }
 
-    const passwordHash = await bcrypt.hash(dto.password, 10);
+    const passwordHash = await bcrypt.hash(dto.password, SALT_ROUNDS);
 
     const user = await this.prisma.user.create({
       data: {
@@ -52,6 +64,8 @@ export class ManagerService {
         role: dto.role,
         managerId: actor.userId,
         createdById: actor.userId,
+        isVerified: false,
+        isTemporaryPassword: true,
       },
     });
 
@@ -80,7 +94,43 @@ export class ManagerService {
       },
     });
 
-    return this.toTeamMemberResponse(fullUser);
+    const organization = await this.prisma.organization.findUniqueOrThrow({ where: { id: actor.organizationId } });
+    // The member row is already committed — a failed invite email is reported
+    // as a warning on the response rather than thrown, so the caller doesn't
+    // retry and create a duplicate.
+    const token = await this.verificationService.issueToken(user.id, VerificationTokenType.USER_VERIFY);
+    const emailDelivery = await this.mailService.attempt(() =>
+      this.mailService.sendTeamMemberInvite({
+        to: user.email,
+        name: user.firstName,
+        orgName: organization.name,
+        roleLabel: dto.role,
+        tempPassword: dto.password,
+        verifyUrl: this.buildVerifyUrl(token),
+      }),
+    );
+
+    return { ...this.toTeamMemberResponse(fullUser), emailDelivery };
+  }
+
+  /** Resends a fresh 24h verification link to a team member who hasn't verified yet. */
+  async resendVerification(actor: AuthenticatedUser, id: string): Promise<{ success: boolean }> {
+    const member = await this.assertOwnsTeamMember(actor, id);
+    if (member.isVerified) {
+      throw new ConflictException('This team member has already verified their account');
+    }
+
+    const organization = await this.prisma.organization.findUniqueOrThrow({ where: { id: actor.organizationId } });
+    const token = await this.verificationService.issueToken(member.id, VerificationTokenType.USER_VERIFY);
+    await this.mailService.sendVerificationReminder({
+      to: member.email,
+      name: member.firstName,
+      orgName: organization.name,
+      verifyUrl: this.buildVerifyUrl(token),
+      origin: 'organization',
+    });
+
+    return { success: true };
   }
 
   async findTeamMembers(actor: AuthenticatedUser, query: TeamMemberQueryDto) {
@@ -110,7 +160,7 @@ export class ManagerService {
       this.prisma.user.count({ where }),
     ]);
 
-    return { items, total, page, pageSize };
+    return { items: items.map(({ passwordHash, ...rest }) => rest), total, page, pageSize };
   }
 
   async findOneTeamMember(actor: AuthenticatedUser, id: string): Promise<User> {

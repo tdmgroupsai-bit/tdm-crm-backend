@@ -80,6 +80,12 @@ export class OrganizationsController {
     return this.organizationsService.addAdmin(actor, id, dto);
   }
 
+  @Post(':id/resend-verification')
+  @ApiOperation({ summary: "Resend the verification email to every not-yet-verified admin in this organization" })
+  resendAdminVerification(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
+    return this.organizationsService.resendAdminVerification(actor, id);
+  }
+
   @Patch(':id/suspend')
   @ApiOperation({ summary: 'Suspend an Organization, disabling all of its users' })
   suspend(

@@ -1,6 +1,6 @@
 generator client {
-  provider = "prisma-client-js"
-   binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
 }
 
 datasource db {
@@ -186,6 +186,11 @@ enum UserAuditAction {
   PASSWORD_RESET
 }
 
+enum VerificationTokenType {
+  ORG_ADMIN_VERIFY
+  USER_VERIFY
+}
+
 enum OrganizationStatus {
   ACTIVE
   SUSPENDED
@@ -285,6 +290,14 @@ model Organization {
 
   isDemo Boolean @default(false)
 
+  // Defaults to false: every organization is created together with its first
+  // admin and stays pending until that admin clicks the verification link
+  // emailed to them. Organizations that predate this column were backfilled
+  // as verified by its migration, and the demo org is seeded verified
+  // explicitly — nothing else may verify itself.
+  isVerified Boolean   @default(false)
+  verifiedAt DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -304,6 +317,7 @@ model Organization {
   employeeActivities EmployeeActivity[]
   tasks              Task[]
   notifications      Notification[]
+  verificationTokens VerificationToken[]
 
   @@map("organizations")
 }
@@ -345,6 +359,18 @@ model User {
   employeeCode String?
   photoUrl     String?
 
+  // Defaults to true so existing accounts are backfilled as verified by this
+  // column's migration. Every new account created through an invite flow
+  // (org admin, manager, team member) is explicitly created with
+  // isVerified:false and must click its emailed verification link before it
+  // can log in.
+  isVerified          Boolean   @default(true)
+  verifiedAt          DateTime?
+  // True while the account's current password is one typed by whoever
+  // created it (shown to admins as "temp password" until the user changes
+  // it themselves via the profile page).
+  isTemporaryPassword Boolean   @default(false)
+
   isDeleted Boolean   @default(false)
   deletedAt DateTime?
 
@@ -384,6 +410,9 @@ model User {
   tasksOwned         Task[]             @relation("TaskOwner")
   tasksCreated       Task[]             @relation("TaskCreatedBy")
   notifications      Notification[]
+
+  verificationTokens VerificationToken[]
+  passwordResetOtps  PasswordResetOtp[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -430,6 +459,53 @@ model RefreshToken {
 
   @@index([userId])
   @@map("refresh_tokens")
+}
+
+// Backs both the org-admin "verify your organization" email link and the
+// team-member/manager "verify your account" invite link — both ultimately
+// verify a User; organizationId is only set (and only acted on) for
+// ORG_ADMIN_VERIFY tokens, where consuming it also marks the Organization
+// verified.
+model VerificationToken {
+  id   String                @id @default(uuid())
+  type VerificationTokenType
+
+  tokenHash String @unique
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  expiresAt  DateTime
+  consumedAt DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([organizationId])
+  @@map("verification_tokens")
+}
+
+// Short-lived OTP for the "forgot password" flow, requested while logged
+// out. Separate from VerificationToken since it's a numeric code emailed to
+// re-type, not a link, and carries its own attempt-limiting.
+model PasswordResetOtp {
+  id String @id @default(uuid())
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  otpHash    String
+  attempts   Int       @default(0)
+  expiresAt  DateTime
+  consumedAt DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@map("password_reset_otps")
 }
 
 model PlatformIntegration {
@@ -514,11 +590,11 @@ model Lead {
   lastContactedAt    DateTime?
   nextFollowUpAt     DateTime?
   siteVisitDate      DateTime?
-  visitStatus        VisitStatus?      @default(NOT_SCHEDULED)
+  visitStatus        VisitStatus?     @default(NOT_SCHEDULED)
   mainObjection      String?
   bookingProbability Int? // 0-100
-  bookingStatus      BookingStatus?    @default(NOT_BOOKED)
-  bookingValue       Decimal?          @db.Decimal(14, 2)
+  bookingStatus      BookingStatus?   @default(NOT_BOOKED)
+  bookingValue       Decimal?         @db.Decimal(14, 2)
   lostNurtureReason  String?
   remarks            String?
 

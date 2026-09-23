@@ -1,11 +1,14 @@
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import * as crypto from 'crypto';
-import { LeadStatus, UserRole } from '@prisma/client';
+import * as bcrypt from 'bcrypt';
+import { LeadStatus, NotificationType, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { AttendanceService } from './attendance.service';
 import { TargetsService } from './targets.service';
-import { UpdateProfileDto, UpdateEmployeeCodeDto } from '../dto/update-profile.dto';
+import { UpdateProfileDto, UpdateEmployeeCodeDto, ChangeEmailDto, ChangePasswordDto } from '../dto/update-profile.dto';
+
+const SALT_ROUNDS = 12;
 
 interface EmployeeSummary {
   userId: string;
@@ -35,6 +38,8 @@ interface EmployeeProfile {
   photoUrl: string | null;
   joiningDate: Date;
   isActive: boolean;
+  isVerified: boolean;
+  isTemporaryPassword: boolean;
   managerId: string | null;
   managerName: string | null;
 }
@@ -167,6 +172,8 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
       photoUrl: employee.photoUrl,
       joiningDate: employee.createdAt,
       isActive: employee.isActive,
+      isVerified: employee.isVerified,
+      isTemporaryPassword: employee.isTemporaryPassword,
       managerId: employee.managerId,
       managerName: employee.manager ? `${employee.manager.firstName} ${employee.manager.lastName}` : null,
     };
@@ -176,12 +183,84 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
     await this.prisma.user.update({
       where: { id: actor.userId },
       data: {
+        ...(dto.firstName !== undefined ? { firstName: dto.firstName } : {}),
+        ...(dto.lastName !== undefined ? { lastName: dto.lastName } : {}),
         ...(dto.phone !== undefined ? { phone: dto.phone } : {}),
         ...(dto.photoUrl !== undefined ? { photoUrl: dto.photoUrl } : {}),
       },
     });
 
+    await this.prisma.notification.create({
+      data: {
+        organizationId: actor.organizationId,
+        userId: actor.userId,
+        type: NotificationType.GENERIC,
+        title: 'Profile updated',
+        message: 'Your profile details were updated.',
+      },
+    });
+
     return this.getProfile(actor, actor.userId);
+  }
+
+  async changeEmail(actor: AuthenticatedUser, dto: ChangeEmailDto): Promise<EmployeeProfile> {
+    const user = await this.prisma.user.findUniqueOrThrow({ where: { id: actor.userId } });
+
+    const passwordMatches = await bcrypt.compare(dto.currentPassword, user.passwordHash);
+    if (!passwordMatches) {
+      throw new UnauthorizedException('Current password is incorrect');
+    }
+
+    const existing = await this.prisma.user.findUnique({
+      where: { organizationId_email: { organizationId: actor.organizationId, email: dto.newEmail } },
+    });
+    if (existing && existing.id !== actor.userId) {
+      throw new ConflictException('A user with this email already exists in your organization');
+    }
+
+    await this.prisma.$transaction([
+      this.prisma.user.update({ where: { id: actor.userId }, data: { email: dto.newEmail } }),
+      this.prisma.notification.create({
+        data: {
+          organizationId: actor.organizationId,
+          userId: actor.userId,
+          type: NotificationType.GENERIC,
+          title: 'Email updated',
+          message: `Your login email was changed to ${dto.newEmail}.`,
+        },
+      }),
+    ]);
+
+    return this.getProfile(actor, actor.userId);
+  }
+
+  async changePassword(actor: AuthenticatedUser, dto: ChangePasswordDto): Promise<{ success: boolean }> {
+    const user = await this.prisma.user.findUniqueOrThrow({ where: { id: actor.userId } });
+
+    const passwordMatches = await bcrypt.compare(dto.currentPassword, user.passwordHash);
+    if (!passwordMatches) {
+      throw new UnauthorizedException('Current password is incorrect');
+    }
+
+    const passwordHash = await bcrypt.hash(dto.newPassword, SALT_ROUNDS);
+
+    await this.prisma.$transaction([
+      this.prisma.user.update({
+        where: { id: actor.userId },
+        data: { passwordHash, isTemporaryPassword: false },
+      }),
+      this.prisma.notification.create({
+        data: {
+          organizationId: actor.organizationId,
+          userId: actor.userId,
+          type: NotificationType.GENERIC,
+          title: 'Password changed',
+          message: 'Your password was changed successfully.',
+        },
+      }),
+    ]);
+
+    return { success: true };
   }
 
   async setEmployeeCode(actor: AuthenticatedUser, employeeId: string, dto: UpdateEmployeeCodeDto): Promise<EmployeeProfile> {

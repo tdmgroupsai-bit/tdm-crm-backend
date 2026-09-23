@@ -1,6 +1,7 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { SubscriptionPlan } from '@prisma/client';
 import {
+  IsDefined,
   IsEmail,
   IsEnum,
   IsInt,
@@ -57,11 +58,11 @@ export class CreateOrganizationDto {
 
   @ApiProperty({
     type: CreateOrgAdminDto,
-    required: false,
-    description: 'Optional — create the first Admin immediately. If omitted, add one later via POST /organizations/:id/admin',
+    description:
+      'Required — the first Admin for this organization. They are created alongside the org and emailed a welcome + verification link immediately, and the org stays unverified until they click it. Further Admins are added via POST /organizations/:id/admin.',
   })
-  @IsOptional()
+  @IsDefined({ message: 'First admin details are required to create an organization' })
   @ValidateNested()
   @Type(() => CreateOrgAdminDto)
-  admin?: CreateOrgAdminDto;
+  admin!: CreateOrgAdminDto;
 }

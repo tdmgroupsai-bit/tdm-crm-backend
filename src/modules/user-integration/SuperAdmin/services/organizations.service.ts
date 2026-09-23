@@ -1,8 +1,11 @@
 import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { OrganizationStatus, Prisma, UserRole } from '@prisma/client';
+import { ConfigService } from '@nestjs/config';
+import { OrganizationStatus, Prisma, UserRole, VerificationTokenType } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
+import { EmailDeliveryStatus, MailService } from '../../../mail/mail.service';
+import { VerificationService } from '../../../verification/verification.service';
 import { CreateOrganizationDto } from '../dto/organisations.dto';
 import { UpdateOrganizationDto } from '../dto/update-organization.dto';
 import { SuspendOrganizationDto } from '../dto/suspend-organization.dto';
@@ -14,7 +17,17 @@ const SALT_ROUNDS = 12;
 
 @Injectable()
 export class OrganizationsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly configService: ConfigService,
+    private readonly mailService: MailService,
+    private readonly verificationService: VerificationService,
+  ) {}
+
+  private buildVerifyUrl(token: string): string {
+    const frontendUrl = this.configService.get<string>('FRONTEND_URL', 'http://localhost:5174');
+    return `${frontendUrl.replace(/\/$/, '')}/verify-email?token=${token}`;
+  }
 
   private assertSuperAdmin(actor: AuthenticatedUser) {
     if (actor.role !== UserRole.SUPER_ADMIN) {
@@ -52,10 +65,12 @@ export class OrganizationsService {
 
     const slug = await this.generateUniqueSlug(dto.name);
 
-    // Admin is optional at creation time — hash the password only if one was provided
-    const adminPasswordHash = dto.admin ? await bcrypt.hash(dto.admin.adminPassword, SALT_ROUNDS) : null;
+    // Every organization is created with its first admin, so the welcome +
+    // verification email always has a recipient and the org can never come
+    // into existence already verified.
+    const adminPasswordHash = await bcrypt.hash(dto.admin.adminPassword, SALT_ROUNDS);
 
-    const organization = await this.prisma.$transaction(async (tx) => {
+    const { organization, admin } = await this.prisma.$transaction(async (tx) => {
       const org = await tx.organization.create({
         data: {
           name: dto.name,
@@ -67,6 +82,10 @@ export class OrganizationsService {
           plan: dto.plan,
           maxUsers: dto.maxUsers,
           maxLeadsPerMonth: dto.maxLeadsPerMonth,
+          // Set explicitly rather than left to the schema default, so the org
+          // stays pending until the admin created below clicks the link in
+          // their verification email.
+          isVerified: false,
         },
       });
 
@@ -78,33 +97,51 @@ export class OrganizationsService {
         },
       });
 
-      // Only create an Admin if the caller actually provided one
-      if (dto.admin && adminPasswordHash) {
-        const admin = await tx.user.create({
-          data: {
-            organizationId: org.id,
-            email: dto.admin.adminEmail,
-            passwordHash: adminPasswordHash,
-            firstName: dto.admin.adminFirstName,
-            lastName: dto.admin.adminLastName,
-            role: UserRole.ADMIN,
-            createdById: actor.userId,
-          },
-        });
+      const createdAdmin = await tx.user.create({
+        data: {
+          organizationId: org.id,
+          email: dto.admin.adminEmail,
+          passwordHash: adminPasswordHash,
+          firstName: dto.admin.adminFirstName,
+          lastName: dto.admin.adminLastName,
+          role: UserRole.ADMIN,
+          createdById: actor.userId,
+          isVerified: false,
+          isTemporaryPassword: true,
+        },
+      });
 
-        await tx.userAuditLog.create({
-          data: {
-            action: 'ADMIN_CREATED',
-            performedById: actor.userId,
-            targetUserId: admin.id,
-          },
-        });
-      }
+      await tx.userAuditLog.create({
+        data: {
+          action: 'ADMIN_CREATED',
+          performedById: actor.userId,
+          targetUserId: createdAdmin.id,
+        },
+      });
 
-      return org;
+      return { organization: org, admin: createdAdmin };
     });
 
-    return organization;
+    // The org and admin are already committed above, so a failed invite email
+    // is reported alongside the created record rather than thrown — retrying
+    // the request would otherwise duplicate the organization. The caller shows
+    // this warning and can fall back to "resend verification".
+    const token = await this.verificationService.issueToken(
+      admin.id,
+      VerificationTokenType.ORG_ADMIN_VERIFY,
+      organization.id,
+    );
+    const emailDelivery: EmailDeliveryStatus = await this.mailService.attempt(() =>
+      this.mailService.sendOrgAdminInvite({
+        to: admin.email,
+        orgName: organization.name,
+        adminName: admin.firstName,
+        tempPassword: dto.admin.adminPassword,
+        verifyUrl: this.buildVerifyUrl(token),
+      }),
+    );
+
+    return { ...organization, emailDelivery };
   }
 
   // Adds an Admin to an organization. Not restricted to "first" admin only —
@@ -138,6 +175,8 @@ export class OrganizationsService {
           lastName: dto.adminLastName,
           role: UserRole.ADMIN,
           createdById: actor.userId,
+          isVerified: false,
+          isTemporaryPassword: true,
         },
       });
 
@@ -152,7 +191,49 @@ export class OrganizationsService {
       return newAdmin;
     });
 
-    return admin;
+    const token = await this.verificationService.issueToken(admin.id, VerificationTokenType.ORG_ADMIN_VERIFY, organization.id);
+    const emailDelivery = await this.mailService.attempt(() =>
+      this.mailService.sendOrgAdminInvite({
+        to: admin.email,
+        orgName: organization.name,
+        adminName: admin.firstName,
+        tempPassword: dto.adminPassword,
+        verifyUrl: this.buildVerifyUrl(token),
+      }),
+    );
+
+    return { ...admin, emailDelivery };
+  }
+
+  /** Resends a fresh 24h verification link to every not-yet-verified admin in this organization. */
+  async resendAdminVerification(actor: AuthenticatedUser, organizationId: string) {
+    this.assertSuperAdmin(actor);
+
+    const organization = await this.prisma.organization.findUnique({ where: { id: organizationId } });
+    if (!organization) {
+      throw new NotFoundException('Organization not found');
+    }
+
+    const pendingAdmins = await this.prisma.user.findMany({
+      where: { organizationId, role: UserRole.ADMIN, isDeleted: false, isVerified: false },
+    });
+    if (pendingAdmins.length === 0) {
+      throw new ConflictException('There are no unverified admins in this organization');
+    }
+
+    for (const admin of pendingAdmins) {
+      const token = await this.verificationService.issueToken(admin.id, VerificationTokenType.ORG_ADMIN_VERIFY, organization.id);
+      await this.mailService.sendVerificationReminder({
+        to: admin.email,
+        name: admin.firstName,
+        orgName: organization.name,
+        verifyUrl: this.buildVerifyUrl(token),
+        // Super Admin chasing an org admin — speaks as the platform.
+        origin: 'platform',
+      });
+    }
+
+    return { success: true };
   }
 
   async findAll(actor: AuthenticatedUser, query: ListOrganizationsQueryDto) {

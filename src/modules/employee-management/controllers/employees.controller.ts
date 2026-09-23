@@ -6,7 +6,7 @@ import { Roles } from '../../../common/decorators/roles.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { UserRole } from '@prisma/client';
 import { EmployeesService } from '../services/employees.service';
-import { UpdateProfileDto, UpdateEmployeeCodeDto } from '../dto/update-profile.dto';
+import { UpdateProfileDto, UpdateEmployeeCodeDto, ChangeEmailDto, ChangePasswordDto } from '../dto/update-profile.dto';
 
 @ApiTags('employees')
 @ApiBearerAuth('access-token')
@@ -35,6 +35,18 @@ export class EmployeesController {
   @ApiOperation({ summary: 'Update the caller\'s own phone number / profile photo' })
   updateMyProfile(@CurrentUser() actor: AuthenticatedUser, @Body() dto: UpdateProfileDto) {
     return this.employeesService.updateMyProfile(actor, dto);
+  }
+
+  @Patch('me/email')
+  @ApiOperation({ summary: "Change the caller's own login email (requires current password)" })
+  changeMyEmail(@CurrentUser() actor: AuthenticatedUser, @Body() dto: ChangeEmailDto) {
+    return this.employeesService.changeEmail(actor, dto);
+  }
+
+  @Patch('me/password')
+  @ApiOperation({ summary: "Change the caller's own password (requires current password)" })
+  changeMyPassword(@CurrentUser() actor: AuthenticatedUser, @Body() dto: ChangePasswordDto) {
+    return this.employeesService.changePassword(actor, dto);
   }
 
   @Get(':id/summary')

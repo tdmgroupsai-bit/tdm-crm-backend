@@ -4,10 +4,13 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { UserRole } from '@prisma/client';
+import { ConfigService } from '@nestjs/config';
+import { UserRole, VerificationTokenType } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
+import { MailService } from '../../../mail/mail.service';
+import { VerificationService } from '../../../verification/verification.service';
 import { CreateManagerDto } from '../dto/create-manager.dto';
 import { UpdateManagerDto } from '../dto/update-manager.dto';
 import { DeleteManagerDto } from '../dto/delete-manager.dto';
@@ -16,7 +19,17 @@ const SALT_ROUNDS = 12;
 
 @Injectable()
 export class ManagersService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly configService: ConfigService,
+    private readonly mailService: MailService,
+    private readonly verificationService: VerificationService,
+  ) {}
+
+  private buildVerifyUrl(token: string): string {
+    const frontendUrl = this.configService.get<string>('FRONTEND_URL', 'http://localhost:5174');
+    return `${frontendUrl.replace(/\/$/, '')}/verify-email?token=${token}`;
+  }
 
   private assertAdmin(actor: AuthenticatedUser) {
     if (actor.role !== UserRole.ADMIN) {
@@ -53,7 +66,7 @@ export class ManagersService {
 
     const passwordHash = await bcrypt.hash(dto.password, SALT_ROUNDS);
 
-    const manager = await this.prisma.$transaction(async (tx) => {
+    const { manager, organization } = await this.prisma.$transaction(async (tx) => {
       const newManager = await tx.user.create({
         data: {
           organizationId: actor.organizationId,
@@ -63,6 +76,8 @@ export class ManagersService {
           lastName: dto.lastName,
           role: UserRole.MANAGER,
           createdById: actor.userId,
+          isVerified: false,
+          isTemporaryPassword: true,
         },
       });
 
@@ -74,10 +89,48 @@ export class ManagersService {
         },
       });
 
-      return newManager;
+      const org = await tx.organization.findUniqueOrThrow({ where: { id: actor.organizationId } });
+
+      return { manager: newManager, organization: org };
     });
 
-    return manager;
+    // Manager row is already committed — surface a failed invite email as a
+    // warning on the response instead of failing the whole creation.
+    const token = await this.verificationService.issueToken(manager.id, VerificationTokenType.USER_VERIFY);
+    const emailDelivery = await this.mailService.attempt(() =>
+      this.mailService.sendTeamMemberInvite({
+        to: manager.email,
+        name: manager.firstName,
+        orgName: organization.name,
+        roleLabel: 'Manager',
+        tempPassword: dto.password,
+        verifyUrl: this.buildVerifyUrl(token),
+      }),
+    );
+
+    return { ...manager, emailDelivery };
+  }
+
+  /** Resends a fresh 24h verification link to a Manager who hasn't verified yet. */
+  async resendVerification(actor: AuthenticatedUser, id: string) {
+    this.assertAdmin(actor);
+
+    const manager = await this.getOrgScopedManager(actor, id);
+    if (manager.isVerified) {
+      throw new ConflictException('This manager has already verified their account');
+    }
+
+    const organization = await this.prisma.organization.findUniqueOrThrow({ where: { id: actor.organizationId } });
+    const token = await this.verificationService.issueToken(manager.id, VerificationTokenType.USER_VERIFY);
+    await this.mailService.sendVerificationReminder({
+      to: manager.email,
+      name: manager.firstName,
+      orgName: organization.name,
+      verifyUrl: this.buildVerifyUrl(token),
+      origin: 'organization',
+    });
+
+    return { success: true };
   }
 
   async findAll(actor: AuthenticatedUser) {
@@ -95,6 +148,9 @@ export class ManagersService {
         firstName: true,
         lastName: true,
         isActive: true,
+        isVerified: true,
+        verifiedAt: true,
+        isTemporaryPassword: true,
         createdAt: true,
         createdById: true,
       },

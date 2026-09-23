@@ -17,6 +17,10 @@ async function main() {
       slug: 'demo-realty-group',
       contactEmail: 'contact@demorealty.com',
       isDemo: true,
+      // The demo org has no admin invite to wait on, so it is seeded already
+      // verified. Organizations created through the CRM start unverified.
+      isVerified: true,
+      verifiedAt: new Date(),
     },
   });
 

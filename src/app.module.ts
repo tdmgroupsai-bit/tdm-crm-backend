@@ -10,12 +10,16 @@ import { LeadAllocationAdminModule } from './modules/lead-allocation-admin/lead-
 import { WhatsAppIntegrationModule } from './modules/whatsapp-integration/whatsapp-integration.module';
 import { TasksModule } from './modules/tasks/tasks.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
+import { MailModule } from './modules/mail/mail.module';
+import { VerificationModule } from './modules/verification/verification.module';
 
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true, envFilePath: '.env' }),
     ScheduleModule.forRoot(),
     PrismaModule,
+    MailModule,
+    VerificationModule,
     UserIntegrationModule,
     LeadIngestionModule,
     PlatformIntegrationModule,

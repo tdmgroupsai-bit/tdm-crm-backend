@@ -64,6 +64,13 @@ export class ManagerController {
     return this.managerService.updateTeamMember(actor, id, dto);
   }
 
+  @Post('team-members/:id/resend-verification')
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: "Resend a team member's verification email with a fresh 24-hour link" })
+  resendVerification(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
+    return this.managerService.resendVerification(actor, id);
+  }
+
   @Post('team-members/:id/projects')
   @ApiBearerAuth('access-token')
   @ApiOperation({ summary: 'Categorize a team member under a project created by an admin' })

@@ -55,6 +55,12 @@ export class ManagersController {
     return this.managersService.updateManager(actor, id, dto);
   }
 
+  @Post(':id/resend-verification')
+  @ApiOperation({ summary: "Resend a Manager's verification email with a fresh 24-hour link" })
+  resendVerification(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
+    return this.managersService.resendVerification(actor, id);
+  }
+
   @Patch(':id/deactivate')
   @ApiOperation({ summary: 'Deactivate a Manager account' })
   deactivate(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
