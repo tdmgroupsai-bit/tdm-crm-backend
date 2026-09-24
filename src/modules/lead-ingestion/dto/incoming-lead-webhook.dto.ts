@@ -17,6 +17,13 @@ export class IncomingLeadWebhookDto {
   @IsString()
   sourceLeadId?: string;
 
+  // Informational only — the sample payload shared with each RM carries
+  // their platform's name here. The stored Lead.source always comes from
+  // the integration the webhook token belongs to, never from this field.
+  @IsOptional()
+  @IsString()
+  leadSource?: string;
+
   @IsNotEmpty({ message: 'fullName is required' })
   @IsString()
   fullName!: string;
