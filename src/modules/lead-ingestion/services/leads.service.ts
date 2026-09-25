@@ -163,7 +163,10 @@ export class LeadsService {
       throw new ForbiddenException('Only Managers, Admins, or Super Admins can assign leads');
     }
 
-    const lead = await this.prisma.lead.findUnique({ where: { id: leadId } });
+    const lead = await this.prisma.lead.findUnique({
+      where: { id: leadId },
+      include: { assignedTo: { select: { firstName: true, lastName: true } } },
+    });
     if (!lead || lead.organizationId !== actor.organizationId) {
       throw new NotFoundException('Lead not found');
     }
@@ -194,7 +197,9 @@ export class LeadsService {
       data: {
         leadId: lead.id,
         type: wasAssigned ? LeadActivityType.REASSIGNED : LeadActivityType.ASSIGNED,
-        description: `Lead ${wasAssigned ? 'reassigned' : 'assigned'} to user ${assignedToId} by ${actor.email}`,
+        description: lead.assignedTo
+          ? `Lead reassigned from ${lead.assignedTo.firstName} ${lead.assignedTo.lastName} to ${target.firstName} ${target.lastName} by ${actor.email}`
+          : `Lead assigned to ${target.firstName} ${target.lastName} by ${actor.email}`,
         performedById: actor.userId,
         metadata: { previousAssigneeId: lead.assignedToId, newAssigneeId: assignedToId },
       },
@@ -238,7 +243,34 @@ export class LeadsService {
       throw new NotFoundException('Lead not found');
     }
 
-    return lead;
+    return { ...lead, activityLogs: await this.withUserNames(actor.organizationId, lead.activityLogs) };
+  }
+
+  /**
+   * Older timeline entries were saved as "assigned to user <uuid>". Swaps
+   * any user id in a description for that person's name at read time, so
+   * history reads naturally without rewriting stored rows. Ids that no
+   * longer match a user in the org are left as they are.
+   */
+  private async withUserNames<T extends { description: string }>(organizationId: string, logs: T[]): Promise<T[]> {
+    const userIdInText = /(?:user )?\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
+
+    const ids = new Set<string>();
+    for (const log of logs) {
+      for (const match of log.description.matchAll(userIdInText)) ids.add(match[1]);
+    }
+    if (ids.size === 0) return logs;
+
+    const users = await this.prisma.user.findMany({
+      where: { id: { in: [...ids] }, organizationId },
+      select: { id: true, firstName: true, lastName: true },
+    });
+    const names = new Map(users.map((u) => [u.id, `${u.firstName} ${u.lastName}`]));
+
+    return logs.map((log) => ({
+      ...log,
+      description: log.description.replace(userIdInText, (match, id: string) => names.get(id) ?? match),
+    }));
   }
 
   async updateStatus(actor: AuthenticatedUser, leadId: string, dto: UpdateLeadStatusDto): Promise<Lead> {
@@ -500,13 +532,17 @@ export class LeadsService {
     const updated = await this.prisma.lead.update({
       where: { id: lead.id },
       data: { assignedToId: newAssigneeId, assignedAt: new Date(), status: LeadStatus.ASSIGNED },
+      include: { assignedTo: { select: { firstName: true, lastName: true } } },
     });
+    const newAssigneeName = updated.assignedTo
+      ? `${updated.assignedTo.firstName} ${updated.assignedTo.lastName}`
+      : 'a different team member';
 
     await this.prisma.leadActivityLog.create({
       data: {
         leadId: lead.id,
         type: LeadActivityType.REASSIGNED,
-        description: `Lost lead reassigned to a different team member (${reason})`,
+        description: `Lost lead reassigned to ${newAssigneeName} (${reason})`,
         metadata: { previousAssigneeId: excludeUserId, newAssigneeId, reason },
       },
     });
