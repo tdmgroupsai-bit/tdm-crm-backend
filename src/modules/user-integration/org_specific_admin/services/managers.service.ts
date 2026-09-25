@@ -2,6 +2,7 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -27,7 +28,17 @@ export class ManagersService {
   ) {}
 
   private buildVerifyUrl(token: string): string {
-    const frontendUrl = this.configService.getOrThrow<string>('FRONTEND_URL');
+    const origins = this.configService
+      .getOrThrow<string>('CORS_ORIGINS')
+      .split(',')
+      .map((origin) => origin.trim())
+      .filter(Boolean);
+    const frontendUrl = origins[origins.length - 1];
+
+    if (!frontendUrl) {
+      throw new InternalServerErrorException('CORS_ORIGINS is not configured');
+    }
+
     return `${frontendUrl.replace(/\/$/, '')}/verify-email?token=${token}`;
   }
 
