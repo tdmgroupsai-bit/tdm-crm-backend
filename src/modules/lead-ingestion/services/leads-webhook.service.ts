@@ -2,7 +2,7 @@ import { BadRequestException, Injectable, UnauthorizedException } from '@nestjs/
 import { timingSafeEqual } from 'crypto';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { LeadActivityType, LeadStatus, PlatformIntegration, Prisma } from '@prisma/client';
+import { LeadActivityType, LeadSource, LeadStatus, PlatformIntegration, Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { IncomingLeadWebhookDto } from '../dto/incoming-lead-webhook.dto';
 import { LeadAllocationService } from './lead-allocation.service';
@@ -10,6 +10,33 @@ import { formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedu
 
 // Without these there's no one to call back, so the lead can't be saved.
 const REQUIRED_FIELDS: (keyof IncomingLeadWebhookDto)[] = ['fullName', 'phone'];
+
+// LeadSource codes with the underscores squashed out, so the usual ways of
+// writing a platform ("Magic Bricks", "MagicBricks", "Housing.com",
+// "housing_com", "No Broker") all resolve to the same code.
+const LEAD_SOURCE_BY_SQUASHED_CODE = new Map<string, LeadSource>(
+  Object.values(LeadSource).map((code) => [code.replace(/_/g, ''), code]),
+);
+// Names that don't squash onto a code on their own.
+const LEAD_SOURCE_ALIASES: Record<string, LeadSource> = {
+  '99ACRES': LeadSource.NINETYNINE_ACRES,
+  HOUSING: LeadSource.HOUSING_COM,
+};
+
+/**
+ * Maps the payload's `leadSource` onto a LeadSource code. Missing or
+ * unrecognised values fall back to the integration's own platform — the
+ * lead is never rejected over it; `recognized: false` only reports it.
+ */
+export function resolveLeadSource(
+  raw: string | undefined,
+  fallback: LeadSource,
+): { source: LeadSource; recognized: boolean } {
+  const squashed = (raw ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!squashed) return { source: fallback, recognized: true };
+  const source = LEAD_SOURCE_BY_SQUASHED_CODE.get(squashed) ?? LEAD_SOURCE_ALIASES[squashed];
+  return source ? { source, recognized: true } : { source: fallback, recognized: false };
+}
 
 export interface ParsedIncomingLead {
   payload: IncomingLeadWebhookDto;
@@ -89,11 +116,17 @@ export class LeadsWebhookService {
     { payload, ignoredFields, invalidFields }: ParsedIncomingLead,
     rawBody: Record<string, unknown>,
   ) {
+    // The RM sends leadSource per lead (one webhook can carry leads from
+    // several platforms of the same group, e.g. Housing.com / PropTiger /
+    // Makaan); when absent or unrecognised the integration's platform is used.
+    const { source, recognized } = resolveLeadSource(payload.leadSource, integration.platform);
+    const unusable = recognized ? invalidFields : [...invalidFields, 'leadSource'];
+
     // Only included in the response when there's something to report, so
     // the platform's developer can see what was skipped while testing.
     const warnings = {
       ...(ignoredFields.length > 0 ? { ignoredFields } : {}),
-      ...(invalidFields.length > 0 ? { invalidFields } : {}),
+      ...(unusable.length > 0 ? { invalidFields: unusable } : {}),
     };
 
     // Update regardless of outcome below — this single field powers
@@ -109,14 +142,14 @@ export class LeadsWebhookService {
       const existing = await this.prisma.lead.findUnique({
         where: {
           source_sourceLeadId: {
-            source: integration.platform,
+            source,
             sourceLeadId: payload.sourceLeadId,
           },
         },
       });
 
       if (existing) {
-        return { status: 'duplicate' as const, leadId: existing.id, ...warnings };
+        return { status: 'duplicate' as const, leadId: existing.id, source, ...warnings };
       }
     }
 
@@ -126,11 +159,11 @@ export class LeadsWebhookService {
     const samePerson = await this.dedupService.findExistingByPhone(integration.organizationId, payload.phone);
     if (samePerson) {
       const { lead, reopened } = await this.dedupService.recordReEnquiry(samePerson, {
-        source: integration.platform,
-        channel: formatSourceLabel(integration.platform),
+        source,
+        channel: formatSourceLabel(source),
         details: rawBody,
       });
-      return { status: 'duplicate' as const, leadId: lead.id, matchedBy: 'phone' as const, reopened, ...warnings };
+      return { status: 'duplicate' as const, leadId: lead.id, matchedBy: 'phone' as const, reopened, source, ...warnings };
     }
 
     // Try to resolve projectName to an actual Project row. Falls
@@ -158,7 +191,7 @@ export class LeadsWebhookService {
     const lead = await this.prisma.lead.create({
       data: {
         organizationId: integration.organizationId,
-        source: integration.platform,
+        source,
         sourceLeadId: payload.sourceLeadId,
         fullName: payload.fullName,
         phone: payload.phone,
@@ -186,11 +219,13 @@ export class LeadsWebhookService {
       data: {
         leadId: lead.id,
         type: LeadActivityType.CREATED,
-        description: `Lead ingested via webhook from ${integration.platform}${assignedToId ? ' and auto-assigned' : ''}`,
-        metadata: { assignedToId, source: integration.platform, projectId: projectId ?? null },
+        description: `Lead ingested via webhook from ${formatSourceLabel(source)}${
+          source !== integration.platform ? ` (through the ${formatSourceLabel(integration.platform)} integration)` : ''
+        }${assignedToId ? ' and auto-assigned' : ''}`,
+        metadata: { assignedToId, source, integrationPlatform: integration.platform, projectId: projectId ?? null },
       },
     });
 
-    return { status: 'created' as const, leadId: lead.id, assignedToId, ...warnings };
+    return { status: 'created' as const, leadId: lead.id, assignedToId, source, ...warnings };
   }
 }

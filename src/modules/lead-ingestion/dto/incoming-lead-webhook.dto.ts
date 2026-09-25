@@ -23,9 +23,11 @@ export class IncomingLeadWebhookDto {
   @IsString()
   sourceLeadId?: string;
 
-  // Informational only — the sample payload shared with each RM carries
-  // their platform's name here. The stored Lead.source always comes from
-  // the integration the webhook token belongs to, never from this field.
+  // Which platform this lead came from — stored as Lead.source. The sample
+  // payload shared with each RM pre-fills their integration's code (e.g.
+  // NINETYNINE_ACRES); common spellings like "99acres" or "Housing.com" are
+  // accepted too (see resolveLeadSource). Missing or unrecognised values fall
+  // back to the integration's own platform.
   @IsOptional()
   @IsString()
   leadSource?: string;
