@@ -27,7 +27,7 @@ export class ManagersService {
   ) {}
 
   private buildVerifyUrl(token: string): string {
-    const frontendUrl = this.configService.get<string>('FRONTEND_URL', 'http://localhost:5174');
+    const frontendUrl = this.configService.getOrThrow<string>('FRONTEND_URL');
     return `${frontendUrl.replace(/\/$/, '')}/verify-email?token=${token}`;
   }
 
