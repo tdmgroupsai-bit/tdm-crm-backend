@@ -3,6 +3,7 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { Lead, LeadActivityType, LeadProgressStage, LeadSource, LeadStatus, UserRole } from '@prisma/client';
@@ -17,6 +18,8 @@ import { formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedu
 
 @Injectable()
 export class LeadsService {
+  private readonly logger = new Logger(LeadsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly allocationService: LeadAllocationService,
@@ -244,6 +247,40 @@ export class LeadsService {
     }
 
     return { ...lead, activityLogs: await this.withUserNames(actor.organizationId, lead.activityLogs) };
+  }
+
+  /**
+   * Permanently deletes a lead — Admins/Super Admins only, whatever its
+   * status and whoever it's assigned to. Its activity log and check-out
+   * report entries cascade with it and its WhatsApp chat is deleted
+   * alongside it; tasks and employee activities that pointed at it are kept,
+   * just unlinked (their leadId is SET NULL by the foreign key).
+   */
+  async remove(actor: AuthenticatedUser, leadId: string): Promise<{ message: string; id: string }> {
+    if (!([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role)) {
+      throw new ForbiddenException('Only Admins or Super Admins can delete leads');
+    }
+
+    const lead = await this.prisma.lead.findUnique({ where: { id: leadId } });
+    if (!lead || lead.organizationId !== actor.organizationId) {
+      throw new NotFoundException('Lead not found');
+    }
+
+    // whatsapp_messages.leadId is ON DELETE RESTRICT, so the chat has to go
+    // first or the lead delete fails on the foreign key.
+    await this.prisma.$transaction([
+      this.prisma.whatsAppMessage.deleteMany({ where: { leadId } }),
+      this.prisma.lead.delete({ where: { id: leadId } }),
+    ]);
+
+    // The lead's own activity log is deleted with it, so this is the only
+    // remaining record of who removed it.
+    this.logger.log(
+      `Lead ${lead.id} (#${lead.leadNumber} ${lead.fullName}, ${lead.phone}, status ${lead.status}, ` +
+        `assigned to ${lead.assignedToId ?? 'nobody'}) permanently deleted by ${actor.email}`,
+    );
+
+    return { message: 'Lead deleted', id: lead.id };
   }
 
   /**

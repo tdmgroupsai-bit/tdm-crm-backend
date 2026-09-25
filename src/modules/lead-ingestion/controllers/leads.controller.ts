@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   ForbiddenException,
   Get,
   Headers,
@@ -22,6 +23,7 @@ import { AssignLeadDto } from '../dto/assign-lead.dto';
 import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
 import { UpdateLeadFollowUpDto } from '../dto/update-lead-followup.dto';
 import { ShuffleLostLeadsDto } from '../dto/shuffle-lost-leads.dto';
+import { DeleteLeadDto } from '../dto/delete-lead.dto';
 
 // Maps each external portal source to the env var holding its shared webhook secret.
 const PORTAL_SECRET_ENV_KEY: Partial<Record<LeadSource, string>> = {
@@ -148,5 +150,16 @@ export class LeadsController {
   @ApiOperation({ summary: 'Fetch a single lead with its full activity log' })
   findOne(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
     return this.leadsService.findOne(actor, id);
+  }
+
+  @Delete(':id')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary: 'Permanently delete a lead, whatever its status or assignee (Admin/Super Admin only)',
+    description: 'The body must carry `confirmation: "delete"` — the typed confirmation from the second dialog step.',
+  })
+  remove(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() _dto: DeleteLeadDto) {
+    return this.leadsService.remove(actor, id);
   }
 }
