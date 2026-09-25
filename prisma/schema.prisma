@@ -602,6 +602,7 @@ model Lead {
   whatsappMessages   WhatsAppMessage[]
   employeeActivities EmployeeActivity[]
   tasks              Task[]
+  attendanceReports  AttendanceLead[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -772,6 +773,11 @@ model Attendance {
   checkInAt  DateTime?
   checkOutAt DateTime?
 
+  // End-of-day work report, mandatory at check-out: a free-text summary of
+  // what was done that day, plus the leads it was done on (workedLeads).
+  checkOutSummary String?
+  workedLeads     AttendanceLead[]
+
   leaveRequestId String?
   leaveRequest   LeaveRequest? @relation(fields: [leaveRequestId], references: [id])
 
@@ -784,6 +790,21 @@ model Attendance {
   @@index([organizationId, date])
   @@index([userId, date])
   @@map("attendances")
+}
+
+// One lead an employee reported working on in a day's check-out summary.
+model AttendanceLead {
+  attendanceId String
+  attendance   Attendance @relation(fields: [attendanceId], references: [id], onDelete: Cascade)
+
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@id([attendanceId, leadId])
+  @@index([leadId])
+  @@map("attendance_leads")
 }
 
 model Target {

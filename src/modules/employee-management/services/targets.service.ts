@@ -52,6 +52,11 @@ export class TargetsService {
     return this.buildProgress(employee.id, `${employee.firstName} ${employee.lastName}`, actor.organizationId, year, month);
   }
 
+  /** Current-month target vs actual for one employee — caller is responsible for the access check. */
+  async getProgressForEmployee(userId: string, fullName: string, organizationId: string): Promise<TargetProgress> {
+    return this.buildProgress(userId, fullName, organizationId);
+  }
+
   async getTeamProgress(actor: AuthenticatedUser, year?: number, month?: number): Promise<TargetProgress[]> {
     if (actor.role !== UserRole.MANAGER) {
       throw new ForbiddenException('Only Managers can view their team\'s targets');

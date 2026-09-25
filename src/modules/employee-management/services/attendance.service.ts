@@ -1,14 +1,30 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
-import { Attendance, AttendanceMarkedBy, AttendanceStatus, LeaveStatus, UserRole } from '@prisma/client';
+import { Attendance, AttendanceMarkedBy, AttendanceStatus, LeaveStatus, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { BUSINESS_TIMEZONE, businessDateOnly, businessStartOfMonth } from '../../../common/utils/business-date.util';
 import { CheckInDto } from '../dto/check-in.dto';
+import { CheckOutDto } from '../dto/check-out.dto';
 import { AttendanceRangeQueryDto } from '../dto/attendance-range-query.dto';
 
 const startOfDay = businessDateOnly;
 const startOfMonth = businessStartOfMonth;
+
+// Roles that only ever see their own assigned leads (mirrors LeadsService.findAll),
+// so they may only report work against those leads at check-out.
+const OWN_LEADS_ONLY_ROLES: UserRole[] = [UserRole.PRESALES, UserRole.POSTSALES, UserRole.AGENT];
+
+// Included on every attendance read so the check-out work report (summary
+// + leads worked on) travels with the record wherever it's shown.
+export const WORKED_LEADS_INCLUDE = {
+  workedLeads: {
+    select: { lead: { select: { id: true, fullName: true, leadNumber: true, status: true } } },
+    orderBy: { createdAt: 'asc' },
+  },
+} satisfies Prisma.AttendanceInclude;
+
+export type AttendanceWithWorkedLeads = Prisma.AttendanceGetPayload<{ include: typeof WORKED_LEADS_INCLUDE }>;
 
 @Injectable()
 export class AttendanceService {
@@ -69,7 +85,11 @@ export class AttendanceService {
     });
   }
 
-  async checkOut(actor: AuthenticatedUser): Promise<Attendance> {
+  /**
+   * Checking out requires the day's work report: a summary of what was done
+   * and, optionally, which leads it was done on.
+   */
+  async checkOut(actor: AuthenticatedUser, dto: CheckOutDto): Promise<AttendanceWithWorkedLeads> {
     const today = startOfDay();
 
     const existing = await this.prisma.attendance.findUnique({
@@ -82,19 +102,49 @@ export class AttendanceService {
       throw new ConflictException('You have already checked out for today');
     }
 
-    return this.prisma.attendance.update({
-      where: { id: existing.id },
-      data: { checkOutAt: new Date() },
+    const leadIds = dto.leadIds ?? [];
+    if (leadIds.length > 0) {
+      const matchingLeads = await this.prisma.lead.count({
+        where: {
+          id: { in: leadIds },
+          organizationId: actor.organizationId,
+          ...(OWN_LEADS_ONLY_ROLES.includes(actor.role) ? { assignedToId: actor.userId } : {}),
+        },
+      });
+      if (matchingLeads !== leadIds.length) {
+        throw new BadRequestException('One or more of the selected leads do not exist or are not assigned to you');
+      }
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      // Conditional on checkOutAt still being null, so a double-submitted
+      // check-out can't record the day's report twice.
+      const { count } = await tx.attendance.updateMany({
+        where: { id: existing.id, checkOutAt: null },
+        data: { checkOutAt: new Date(), checkOutSummary: dto.summary },
+      });
+      if (count === 0) {
+        throw new ConflictException('You have already checked out for today');
+      }
+
+      if (leadIds.length > 0) {
+        await tx.attendanceLead.createMany({
+          data: leadIds.map((leadId) => ({ attendanceId: existing.id, leadId })),
+        });
+      }
+
+      return tx.attendance.findUniqueOrThrow({ where: { id: existing.id }, include: WORKED_LEADS_INCLUDE });
     });
   }
 
-  async getToday(actor: AuthenticatedUser): Promise<Attendance | null> {
+  async getToday(actor: AuthenticatedUser): Promise<AttendanceWithWorkedLeads | null> {
     return this.prisma.attendance.findUnique({
       where: { userId_date: { userId: actor.userId, date: startOfDay() } },
+      include: WORKED_LEADS_INCLUDE,
     });
   }
 
-  async getMyAttendance(actor: AuthenticatedUser, query: AttendanceRangeQueryDto): Promise<Attendance[]> {
+  async getMyAttendance(actor: AuthenticatedUser, query: AttendanceRangeQueryDto): Promise<AttendanceWithWorkedLeads[]> {
     return this.getAttendanceForUser(actor.userId, query);
   }
 
@@ -102,7 +152,7 @@ export class AttendanceService {
     actor: AuthenticatedUser,
     employeeId: string,
     query: AttendanceRangeQueryDto,
-  ): Promise<Attendance[]> {
+  ): Promise<AttendanceWithWorkedLeads[]> {
     const employee = await this.prisma.user.findUnique({ where: { id: employeeId } });
     if (!employee || employee.organizationId !== actor.organizationId) {
       throw new NotFoundException('Employee not found');
@@ -134,6 +184,7 @@ export class AttendanceService {
 
     const attendances = await this.prisma.attendance.findMany({
       where: { userId: { in: directReports.map((u) => u.id) }, date },
+      include: WORKED_LEADS_INCLUDE,
     });
     const byUserId = new Map(attendances.map((a) => [a.userId, a]));
 
@@ -147,6 +198,8 @@ export class AttendanceService {
         checkInAt: record?.checkInAt ?? null,
         checkOutAt: record?.checkOutAt ?? null,
         notes: record?.notes ?? null,
+        checkOutSummary: record?.checkOutSummary ?? null,
+        workedLeads: record?.workedLeads ?? [],
       };
     });
   }
@@ -177,6 +230,7 @@ export class AttendanceService {
 
     const attendances = await this.prisma.attendance.findMany({
       where: { userId: { in: orgMembers.map((u) => u.id) }, date },
+      include: WORKED_LEADS_INCLUDE,
     });
     const byUserId = new Map(attendances.map((a) => [a.userId, a]));
 
@@ -191,17 +245,20 @@ export class AttendanceService {
         checkInAt: record?.checkInAt ?? null,
         checkOutAt: record?.checkOutAt ?? null,
         notes: record?.notes ?? null,
+        checkOutSummary: record?.checkOutSummary ?? null,
+        workedLeads: record?.workedLeads ?? [],
       };
     });
   }
 
-  private async getAttendanceForUser(userId: string, query: AttendanceRangeQueryDto): Promise<Attendance[]> {
+  private async getAttendanceForUser(userId: string, query: AttendanceRangeQueryDto): Promise<AttendanceWithWorkedLeads[]> {
     const from = query.from ? startOfDay(query.from) : startOfMonth();
     const to = query.to ? startOfDay(query.to) : startOfDay();
 
     return this.prisma.attendance.findMany({
       where: { userId, date: { gte: from, lte: to } },
       orderBy: { date: 'desc' },
+      include: WORKED_LEADS_INCLUDE,
     });
   }
 

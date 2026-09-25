@@ -27,11 +27,12 @@ export class WhatsAppIntegrationController {
   // Read-only status check — opened up to every role (not just Admin/Super
   // Admin) so the WhatsApp Inbox page can tell whether to show real
   // conversations or its "not connected yet" demo preview, regardless of
-  // who's viewing it.
+  // who's viewing it. Non-admins get a status-only view with no Meta
+  // account identifiers or webhook URL.
   @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.PRESALES, UserRole.POSTSALES, UserRole.AGENT)
   @Get()
   get(@CurrentUser() user: AuthenticatedUser) {
-    return this.service.getForOrg(user.organizationId);
+    return this.service.getForOrg(user.organizationId, user.role);
   }
 
   @Post('reveal-verify-token')

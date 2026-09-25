@@ -17,7 +17,7 @@ export class EmployeesController {
 
   @Get('team-summary')
   @Roles(UserRole.MANAGER)
-  @ApiOperation({ summary: "Manager's view of their direct team's workload, conversions, and call metrics" })
+  @ApiOperation({ summary: "Manager's view of their direct team's active lead workload" })
   getTeamSummary(@CurrentUser() actor: AuthenticatedUser) {
     return this.employeesService.getTeamSummary(actor);
   }
@@ -59,6 +59,15 @@ export class EmployeesController {
   @ApiOperation({ summary: 'Profile details (contact, joining date, manager, active status) for a single employee' })
   getProfile(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
     return this.employeesService.getProfile(actor, id);
+  }
+
+  @Get(':id/overview')
+  @ApiOperation({
+    summary:
+      'Full detail for a single employee (Admin user detail page): profile, lead pipeline and assigned leads, leave history, target, projects, direct reports and tasks',
+  })
+  getOverview(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
+    return this.employeesService.getOverview(actor, id);
   }
 
   @Patch(':id/employee-code')

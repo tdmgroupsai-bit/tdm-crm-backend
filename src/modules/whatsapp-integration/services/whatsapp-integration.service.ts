@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { WhatsAppIntegration, WhatsAppIntegrationStatus } from '@prisma/client';
+import { UserRole, WhatsAppIntegration, WhatsAppIntegrationStatus } from '@prisma/client';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { EncryptionService } from '../../../common/crypto/encryption.service';
@@ -95,12 +95,37 @@ export class WhatsAppIntegrationService {
     return this.toResponse(integration, true);
   }
 
-  async getForOrg(organizationId: string) {
+  async getForOrg(organizationId: string, role: UserRole) {
     const integration = await this.prisma.whatsAppIntegration.findUnique({ where: { organizationId } });
     if (!integration) {
       throw new NotFoundException('WhatsApp is not connected for this organization yet');
     }
+    if (role !== UserRole.ADMIN && role !== UserRole.SUPER_ADMIN) {
+      return this.toStatusResponse(integration);
+    }
     return this.toResponse(integration, false);
+  }
+
+  /**
+   * Status-only view for non-admin roles (the Integrations page for
+   * Managers, the WhatsApp Inbox for everyone): enough to know whether and
+   * which number is connected, but none of the Meta account identifiers or
+   * the webhook URL, which are admin-only credentials.
+   */
+  private toStatusResponse(integration: WhatsAppIntegration) {
+    return {
+      id: integration.id,
+      organizationId: integration.organizationId,
+      displayPhoneNumber: integration.displayPhoneNumber,
+      businessName: integration.businessName,
+      status: integration.status,
+      verifiedAt: integration.verifiedAt,
+      lastInboundAt: integration.lastInboundAt,
+      lastOutboundAt: integration.lastOutboundAt,
+      isActive: integration.isActive,
+      createdAt: integration.createdAt,
+      updatedAt: integration.updatedAt,
+    };
   }
 
   async revealVerifyToken(organizationId: string) {

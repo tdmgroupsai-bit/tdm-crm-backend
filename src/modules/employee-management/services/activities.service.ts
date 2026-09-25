@@ -9,6 +9,7 @@ import {
   businessDayStartInstant,
 } from '../../../common/utils/business-date.util';
 import { LogActivityDto } from '../dto/log-activity.dto';
+import { WORKED_LEADS_INCLUDE } from './attendance.service';
 
 const MAX_REPORT_RANGE_DAYS = 366;
 
@@ -163,7 +164,10 @@ export class ActivitiesService {
     }
 
     const [attendances, activities] = await Promise.all([
-      this.prisma.attendance.findMany({ where: { userId: targetId, date: { gte: from, lte: to } } }),
+      this.prisma.attendance.findMany({
+        where: { userId: targetId, date: { gte: from, lte: to } },
+        include: WORKED_LEADS_INCLUDE,
+      }),
       this.prisma.employeeActivity.findMany({
         where: { userId: targetId, occurredAt: { gte: businessDayStartInstant(from), lte: businessDayEndInstant(to) } },
         include: { lead: { select: { id: true, fullName: true } } },
@@ -186,7 +190,13 @@ export class ActivitiesService {
       return {
         date: key,
         attendance: attendance
-          ? { status: attendance.status, checkInAt: attendance.checkInAt, checkOutAt: attendance.checkOutAt }
+          ? {
+              status: attendance.status,
+              checkInAt: attendance.checkInAt,
+              checkOutAt: attendance.checkOutAt,
+              checkOutSummary: attendance.checkOutSummary,
+              workedLeads: attendance.workedLeads,
+            }
           : null,
         activities: activitiesByDay.get(key) ?? [],
       };

@@ -20,7 +20,8 @@ import { UpdatePlatformIntegrationDto } from '../dto/update-platform-integration
 
 // Default: Admin/Super Admin only. Managers get read-only access via
 // per-method @Roles overrides on findAll/findOne below (see there) —
-// they can see where leads come from, but not touch webhook config.
+// they can see where leads come from, but never the webhook credentials
+// (URL/token/secret) and cannot touch webhook config.
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
 @Controller('platform-integrations')
@@ -42,11 +43,11 @@ export class PlatformIntegrationController {
   // List view — secret withheld here. This is for monitoring status
   // (isActive, lastReceivedAt), not credential retrieval. Managers can
   // view integrations for visibility into where their leads come from,
-  // but cannot create/edit/deactivate them or reveal secrets.
+  // but get no webhook URL/secret and cannot create/edit/deactivate them.
   @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.MANAGER)
   @Get()
   findAll(@CurrentUser() user: AuthenticatedUser) {
-    return this.platformIntegrationService.findAllForOrg(user.organizationId);
+    return this.platformIntegrationService.findAllForOrg(user.organizationId, user.role);
   }
 
   @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.MANAGER)
@@ -55,6 +56,7 @@ export class PlatformIntegrationController {
     return this.platformIntegrationService.findOneForOrg(
       id,
       user.organizationId,
+      user.role,
     );
   }
 

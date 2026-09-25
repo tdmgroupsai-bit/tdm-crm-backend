@@ -7,6 +7,7 @@ import { Roles } from '../../../common/decorators/roles.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { AttendanceService } from '../services/attendance.service';
 import { CheckInDto } from '../dto/check-in.dto';
+import { CheckOutDto } from '../dto/check-out.dto';
 import { AttendanceRangeQueryDto } from '../dto/attendance-range-query.dto';
 
 @ApiTags('attendance')
@@ -23,9 +24,9 @@ export class AttendanceController {
   }
 
   @Post('check-out')
-  @ApiOperation({ summary: "Mark today's check-out time" })
-  checkOut(@CurrentUser() actor: AuthenticatedUser) {
-    return this.attendanceService.checkOut(actor);
+  @ApiOperation({ summary: "Mark today's check-out time, with the mandatory end-of-day work summary and the leads worked on" })
+  checkOut(@CurrentUser() actor: AuthenticatedUser, @Body() dto: CheckOutDto) {
+    return this.attendanceService.checkOut(actor, dto);
   }
 
   @Get('today')

@@ -1,5 +1,4 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
-import * as crypto from 'crypto';
 import * as bcrypt from 'bcrypt';
 import { LeadStatus, NotificationType, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
@@ -24,8 +23,6 @@ interface TeamMemberSummary {
   fullName: string;
   role: UserRole;
   activeLeadCount: number;
-  totalCallsMock: number;
-  totalTalkTimeMinutesMock: number;
 }
 
 interface EmployeeProfile {
@@ -59,21 +56,6 @@ export class EmployeesService {
     private readonly attendanceService: AttendanceService,
     private readonly targetsService: TargetsService,
   ) {}
-
-  /**
-   * Deterministically derives a plausible-looking call/talk-time metric from
-   * a user id and a lead count, since no call-tracking/telephony integration
-   * exists yet in this scaffold. Swap this out for real CDR-derived data
-   * once a telephony integration module is added.
-   */
-  private mockCallMetrics(userId: string, activeLeadCount: number): { calls: number; talkTimeMinutes: number } {
-    const hash = crypto.createHash('md5').update(userId).digest();
-    const baseCallsPerLead = 2 + (hash[0] % 4); // 2-5 calls per active lead
-    const avgCallMinutes = 3 + (hash[1] % 6); // 3-8 minutes per call
-    const calls = activeLeadCount * baseCallsPerLead + (hash[2] % 5);
-    const talkTimeMinutes = calls * avgCallMinutes;
-    return { calls, talkTimeMinutes };
-  }
 
   async getSummary(actor: AuthenticatedUser, employeeId: string): Promise<EmployeeSummary> {
     const employee = await this.prisma.user.findUnique({ where: { id: employeeId } });
@@ -130,15 +112,11 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
         },
       });
 
-      const { calls, talkTimeMinutes } = this.mockCallMetrics(member.id, activeLeadCount);
-
       results.push({
         userId: member.id,
         fullName: `${member.firstName} ${member.lastName}`,
         role: member.role,
         activeLeadCount,
-        totalCallsMock: calls,
-        totalTalkTimeMinutesMock: talkTimeMinutes,
       });
     }
 
@@ -176,6 +154,118 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
       isTemporaryPassword: employee.isTemporaryPassword,
       managerId: employee.managerId,
       managerName: employee.manager ? `${employee.manager.firstName} ${employee.manager.lastName}` : null,
+    };
+  }
+
+  /**
+   * Everything about one employee in a single payload, for the Admin's user
+   * detail page: profile, lead pipeline plus the assigned leads themselves,
+   * leave history, this month's target, project assignments, direct reports
+   * and tasks. Attendance and day-by-day activity are date-range driven, so
+   * they stay on their own endpoints (GET /attendance/:id, GET
+   * /activities/report). Same access rule as getProfile, which enforces it.
+   */
+  async getOverview(actor: AuthenticatedUser, employeeId: string) {
+    const profile = await this.getProfile(actor, employeeId);
+
+    const [leads, leaveRequests, target, projectManagerLinks, projectPresalesLinks, directReports, tasks] =
+      await Promise.all([
+        this.prisma.lead.findMany({
+          where: { organizationId: actor.organizationId, assignedToId: employeeId },
+          select: {
+            id: true,
+            leadNumber: true,
+            fullName: true,
+            phone: true,
+            email: true,
+            source: true,
+            status: true,
+            progressStage: true,
+            progressStageNote: true,
+            leadTemperature: true,
+            lastContactedAt: true,
+            nextFollowUpAt: true,
+            visitStatus: true,
+            bookingStatus: true,
+            bookingValue: true,
+            assignedAt: true,
+            createdAt: true,
+            updatedAt: true,
+            project: { select: { id: true, name: true } },
+          },
+          orderBy: { updatedAt: 'desc' },
+        }),
+        this.prisma.leaveRequest.findMany({
+          where: { userId: employeeId, organizationId: actor.organizationId },
+          include: { reviewedBy: { select: { id: true, firstName: true, lastName: true } } },
+          orderBy: { startDate: 'desc' },
+        }),
+        this.targetsService.getProgressForEmployee(employeeId, profile.fullName, actor.organizationId),
+        this.prisma.projectManager.findMany({
+          where: { managerId: employeeId },
+          include: { project: { select: { id: true, name: true, location: true, isActive: true } } },
+        }),
+        this.prisma.projectPresales.findMany({
+          where: { presalesId: employeeId },
+          include: { project: { select: { id: true, name: true, location: true, isActive: true } } },
+        }),
+        this.prisma.user.findMany({
+          where: { organizationId: actor.organizationId, managerId: employeeId, isDeleted: false },
+          select: { id: true, firstName: true, lastName: true, email: true, role: true, isActive: true },
+          orderBy: { firstName: 'asc' },
+        }),
+        this.prisma.task.findMany({
+          where: { userId: employeeId, organizationId: actor.organizationId },
+          select: {
+            id: true,
+            title: true,
+            taskType: true,
+            priority: true,
+            status: true,
+            dueAt: true,
+            completedAt: true,
+            createdAt: true,
+            lead: { select: { id: true, fullName: true } },
+          },
+          orderBy: [{ status: 'asc' }, { dueAt: 'asc' }],
+          take: 200,
+        }),
+      ]);
+
+    const statusBreakdown = Object.fromEntries(ALL_STATUSES.map((s) => [s, 0])) as Record<LeadStatus, number>;
+    for (const lead of leads) {
+      statusBreakdown[lead.status] += 1;
+    }
+    const now = new Date();
+    const openStatuses: LeadStatus[] = [LeadStatus.NEW, LeadStatus.ASSIGNED, LeadStatus.IN_PROGRESS];
+
+    const projects = new Map<string, { id: string; name: string; location: string | null; isActive: boolean; assignedAs: string[] }>();
+    for (const link of projectManagerLinks) {
+      projects.set(link.project.id, { ...link.project, assignedAs: ['Team'] });
+    }
+    for (const link of projectPresalesLinks) {
+      const existing = projects.get(link.project.id);
+      if (existing) existing.assignedAs.push('Presales allocation');
+      else projects.set(link.project.id, { ...link.project, assignedAs: ['Presales allocation'] });
+    }
+
+    return {
+      profile,
+      leadSummary: {
+        total: leads.length,
+        activeWorkload: statusBreakdown[LeadStatus.IN_PROGRESS],
+        conversions: statusBreakdown[LeadStatus.CONVERTED],
+        overdueFollowUps: leads.filter(
+          (l) => l.nextFollowUpAt && l.nextFollowUpAt < now && openStatuses.includes(l.status),
+        ).length,
+        statusBreakdown,
+      },
+      leads,
+      leaveRequests,
+      target,
+      projects: [...projects.values()],
+      directReports,
+      tasks,
     };
   }
 
