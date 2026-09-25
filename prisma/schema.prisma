@@ -87,6 +87,9 @@ enum LeadActivityType {
   ASSIGNED
   REASSIGNED
   NOTE_ADDED
+  // The same person (matched by phone number) enquired again — logged on
+  // their existing lead instead of creating a duplicate.
+  RE_ENQUIRED
 }
 
 // Free-text "what stage is this in-progress lead at" — set when a lead is
@@ -546,6 +549,11 @@ model Lead {
   phone    String
   email    String?
 
+  // `phone` reduced to bare digits with any +91 / 0 prefix dropped (see
+  // normalizePhone in lead-dedup.service.ts) — the key new leads are
+  // matched on so the same person is never saved twice in an org.
+  phoneNormalized String?
+
   projectId        String?
   project          Project? @relation(fields: [projectId], references: [id])
   propertyInterest String?
@@ -608,6 +616,7 @@ model Lead {
   updatedAt DateTime @updatedAt
 
   @@unique([source, sourceLeadId])
+  @@index([organizationId, phoneNormalized])
   @@index([organizationId, status])
   @@index([assignedToId, status])
   @@index([organizationId, assignedToId, status])

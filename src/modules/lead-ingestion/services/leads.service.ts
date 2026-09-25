@@ -13,15 +13,37 @@ import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
 import { UpdateLeadFollowUpDto } from '../dto/update-lead-followup.dto';
 import { LeadAllocationService } from './lead-allocation.service';
+import { formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
 
 @Injectable()
 export class LeadsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly allocationService: LeadAllocationService,
+    private readonly dedupService: LeadDedupService,
   ) {}
 
-  async createManual(actor: AuthenticatedUser, dto: CreateLeadManualDto): Promise<Lead> {
+  /**
+   * If the phone number already belongs to a lead in the org, no new lead
+   * is created: the enquiry is logged on the existing one (reopening it if
+   * lost) and that lead is returned with `deduplicated: true`, so the UI can
+   * point the user at it.
+   */
+  async createManual(
+    actor: AuthenticatedUser,
+    dto: CreateLeadManualDto,
+  ): Promise<Lead & { deduplicated: boolean; reopened: boolean }> {
+    const samePerson = await this.dedupService.findExistingByPhone(actor.organizationId, dto.phone);
+    if (samePerson) {
+      const { lead, reopened } = await this.dedupService.recordReEnquiry(samePerson, {
+        source: LeadSource.MANUAL,
+        channel: `manual entry by ${actor.email}`,
+        performedById: actor.userId,
+        details: { ...dto },
+      });
+      return { ...lead, deduplicated: true, reopened };
+    }
+
     if (dto.projectId) {
       const project = await this.prisma.project.findFirst({
         where: { id: dto.projectId, organizationId: actor.organizationId },
@@ -50,6 +72,7 @@ export class LeadsService {
         source: LeadSource.MANUAL,
         fullName: dto.fullName,
         phone: dto.phone,
+        phoneNormalized: normalizePhone(dto.phone),
         email: dto.email,
         projectId: dto.projectId,
         propertyInterest: dto.propertyInterest,
@@ -72,7 +95,7 @@ export class LeadsService {
       },
     });
 
-    return lead;
+    return { ...lead, deduplicated: false, reopened: false };
   }
 
   /**
@@ -82,7 +105,8 @@ export class LeadsService {
    *
    * Deduplicates on (source, sourceLeadId): if a lead with the same source
    * and sourceLeadId already exists, the existing record is returned
-   * unchanged rather than creating a duplicate.
+   * unchanged rather than creating a duplicate. A different enquiry from a
+   * phone number already in the org is logged on that existing lead instead.
    */
   async ingestFromPortal(organizationId: string, dto: PortalIngestDto): Promise<{ lead: Lead; deduplicated: boolean }> {
     const existing = await this.prisma.lead.findUnique({
@@ -91,6 +115,16 @@ export class LeadsService {
 
     if (existing) {
       return { lead: existing, deduplicated: true };
+    }
+
+    const samePerson = await this.dedupService.findExistingByPhone(organizationId, dto.phone);
+    if (samePerson) {
+      const { lead } = await this.dedupService.recordReEnquiry(samePerson, {
+        source: dto.source,
+        channel: formatSourceLabel(dto.source),
+        details: { sourceLeadId: dto.sourceLeadId, fullName: dto.fullName, phone: dto.phone, email: dto.email },
+      });
+      return { lead, deduplicated: true };
     }
 
     const assignedToId = await this.allocationService.selectAssignee(organizationId);
@@ -102,6 +136,7 @@ export class LeadsService {
         sourceLeadId: dto.sourceLeadId,
         fullName: dto.fullName,
         phone: dto.phone,
+        phoneNormalized: normalizePhone(dto.phone),
         email: dto.email,
         propertyInterest: dto.propertyInterest,
         rawPayload: dto.rawPayload as any,
@@ -192,6 +227,10 @@ export class LeadsService {
         activityLogs: { orderBy: { createdAt: 'desc' } },
         assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
         project: { select: { id: true, name: true } },
+        // Lets the detail page show the WhatsApp chat for any lead that has
+        // one — not only WHATSAPP-sourced leads, since a portal lead who
+        // later messages on WhatsApp is matched onto their existing lead.
+        _count: { select: { whatsappMessages: true } },
       },
     });
 

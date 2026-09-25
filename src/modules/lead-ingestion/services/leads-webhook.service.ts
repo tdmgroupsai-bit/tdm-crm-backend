@@ -1,15 +1,30 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { timingSafeEqual } from 'crypto';
-import { LeadActivityType, LeadStatus, PlatformIntegration } from '@prisma/client';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+import { LeadActivityType, LeadStatus, PlatformIntegration, Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { IncomingLeadWebhookDto } from '../dto/incoming-lead-webhook.dto';
 import { LeadAllocationService } from './lead-allocation.service';
+import { formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
+
+// Without these there's no one to call back, so the lead can't be saved.
+const REQUIRED_FIELDS: (keyof IncomingLeadWebhookDto)[] = ['fullName', 'phone'];
+
+export interface ParsedIncomingLead {
+  payload: IncomingLeadWebhookDto;
+  /** Fields we don't use (e.g. the platform's own ids/timestamps) — kept in rawPayload. */
+  ignoredFields: string[];
+  /** Known fields with an unusable value (e.g. "email": "N/A") — dropped, kept in rawPayload. */
+  invalidFields: string[];
+}
 
 @Injectable()
 export class LeadsWebhookService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly allocationService: LeadAllocationService,
+    private readonly dedupService: LeadDedupService,
   ) {}
 
   async findByToken(token: string): Promise<PlatformIntegration | null> {
@@ -39,10 +54,48 @@ export class LeadsWebhookService {
     }
   }
 
+  /**
+   * Lenient on purpose — every platform's system sends payloads its own way,
+   * and a rejected webhook is a lost lead. Only a missing/invalid fullName
+   * or phone is refused; extra fields are ignored and a bad optional value
+   * is dropped, both reported back and preserved in rawPayload. Types are
+   * coerced where possible (e.g. a numeric phone or "3500000" budget).
+   */
+  async parsePayload(body: unknown): Promise<ParsedIncomingLead> {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new BadRequestException('Request body must be a JSON object');
+    }
+
+    const payload = plainToInstance(IncomingLeadWebhookDto, body, { enableImplicitConversion: true });
+    // whitelist strips every property the DTO doesn't declare.
+    const errors = await validate(payload, { whitelist: true, forbidNonWhitelisted: false });
+
+    const requiredErrors = errors.filter((e) => REQUIRED_FIELDS.includes(e.property as keyof IncomingLeadWebhookDto));
+    if (requiredErrors.length > 0) {
+      throw new BadRequestException(requiredErrors.flatMap((e) => Object.values(e.constraints ?? {})));
+    }
+
+    const ignoredFields = Object.keys(body).filter((key) => !(key in payload));
+    const invalidFields = errors.map((e) => e.property);
+    for (const field of invalidFields) {
+      delete (payload as unknown as Record<string, unknown>)[field];
+    }
+
+    return { payload, ignoredFields, invalidFields };
+  }
+
   async ingest(
     integration: PlatformIntegration,
-    payload: IncomingLeadWebhookDto,
+    { payload, ignoredFields, invalidFields }: ParsedIncomingLead,
+    rawBody: Record<string, unknown>,
   ) {
+    // Only included in the response when there's something to report, so
+    // the platform's developer can see what was skipped while testing.
+    const warnings = {
+      ...(ignoredFields.length > 0 ? { ignoredFields } : {}),
+      ...(invalidFields.length > 0 ? { invalidFields } : {}),
+    };
+
     // Update regardless of outcome below — this single field powers
     // an admin-side "hasn't received a lead in 30 days" flag later.
     await this.prisma.platformIntegration.update({
@@ -63,8 +116,21 @@ export class LeadsWebhookService {
       });
 
       if (existing) {
-        return { status: 'duplicate' as const, leadId: existing.id };
+        return { status: 'duplicate' as const, leadId: existing.id, ...warnings };
       }
+    }
+
+    // Same person already in the CRM (matched by phone number, from any
+    // channel): log the repeat enquiry on their existing lead — reopening
+    // it if it was lost — rather than saving a duplicate.
+    const samePerson = await this.dedupService.findExistingByPhone(integration.organizationId, payload.phone);
+    if (samePerson) {
+      const { lead, reopened } = await this.dedupService.recordReEnquiry(samePerson, {
+        source: integration.platform,
+        channel: formatSourceLabel(integration.platform),
+        details: rawBody,
+      });
+      return { status: 'duplicate' as const, leadId: lead.id, matchedBy: 'phone' as const, reopened, ...warnings };
     }
 
     // Try to resolve projectName to an actual Project row. Falls
@@ -96,6 +162,7 @@ export class LeadsWebhookService {
         sourceLeadId: payload.sourceLeadId,
         fullName: payload.fullName,
         phone: payload.phone,
+        phoneNormalized: normalizePhone(payload.phone),
         email: payload.email,
         projectId,
         propertyInterest: payload.propertyInterest ?? payload.projectName,
@@ -104,11 +171,11 @@ export class LeadsWebhookService {
         budgetMax: payload.budgetMax,
         city: payload.city,
         message: payload.message,
-        receivedAt: payload.receivedAt
-          ? new Date(payload.receivedAt)
-          : undefined,
-        // Prisma Json field
-         rawPayload: { ...payload },
+        // Stamped by the CRM on arrival — no longer part of the format
+        // shared with RMs; a platform-supplied time is still honoured.
+        receivedAt: payload.receivedAt ? new Date(payload.receivedAt) : new Date(),
+        // Exactly what the platform sent, extra/invalid fields included.
+        rawPayload: rawBody as Prisma.InputJsonObject,
         status: assignedToId ? LeadStatus.ASSIGNED : LeadStatus.NEW,
         assignedToId,
         assignedAt: assignedToId ? new Date() : null,
@@ -124,6 +191,6 @@ export class LeadsWebhookService {
       },
     });
 
-    return { status: 'created' as const, leadId: lead.id, assignedToId };
+    return { status: 'created' as const, leadId: lead.id, assignedToId, ...warnings };
   }
 }

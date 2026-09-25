@@ -1,5 +1,5 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { Lead, LeadSource, UserRole, WhatsAppIntegrationStatus, WhatsAppMessageDirection, WhatsAppMessageStatus } from '@prisma/client';
+import { Lead, UserRole, WhatsAppIntegrationStatus, WhatsAppMessageDirection, WhatsAppMessageStatus } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { EncryptionService } from '../../../common/crypto/encryption.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
@@ -18,8 +18,10 @@ export class WhatsAppMessagingService {
   ) {}
 
   /**
-   * Feeds the WhatsApp Inbox screen: every WHATSAPP-sourced lead the caller
-   * can see, each with its most recent message for a preview snippet.
+   * Feeds the WhatsApp Inbox screen: every lead with a WhatsApp conversation
+   * the caller can see — WHATSAPP-sourced leads plus leads from other
+   * channels who later messaged in (matched by phone number) — each with
+   * its most recent message for a preview snippet.
    * Scoping mirrors LeadsService.findAll exactly — individual contributors
    * (Agent/Presales/Postsales) see only their own assigned leads; Manager/
    * Admin/Super Admin see the whole organization's WhatsApp leads.
@@ -32,7 +34,7 @@ export class WhatsAppMessagingService {
     const leads = await this.prisma.lead.findMany({
       where: {
         organizationId: actor.organizationId,
-        source: LeadSource.WHATSAPP,
+        whatsappMessages: { some: {} },
         ...(isIndividualContributor ? { assignedToId: actor.userId } : {}),
       },
       include: {
@@ -78,7 +80,15 @@ export class WhatsAppMessagingService {
   async sendMessage(actor: AuthenticatedUser, leadId: string, text: string) {
     const lead = await this.getAccessibleLead(actor, leadId);
 
-    if (lead.source !== LeadSource.WHATSAPP) {
+    // Replies go to the exact WhatsApp number that messaged in — the lead
+    // may have come from another channel (matched by phone number), in which
+    // case sourceLeadId is that portal's id, not a WhatsApp number.
+    const lastInbound = await this.prisma.whatsAppMessage.findFirst({
+      where: { leadId: lead.id, direction: WhatsAppMessageDirection.INBOUND },
+      orderBy: { createdAt: 'desc' },
+      select: { fromPhone: true },
+    });
+    if (!lastInbound) {
       throw new BadRequestException('This lead has no WhatsApp conversation to reply to');
     }
 
@@ -97,7 +107,7 @@ export class WhatsAppMessagingService {
     }
 
     const accessToken = this.encryption.decrypt(integration.accessTokenEncrypted);
-    const to = lead.sourceLeadId ?? lead.phone;
+    const to = lastInbound.fromPhone.replace(/^\+/, '');
 
     const message = await this.prisma.whatsAppMessage.create({
       data: {

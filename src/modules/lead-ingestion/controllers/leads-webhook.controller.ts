@@ -9,7 +9,6 @@ import {
   Post,
 } from '@nestjs/common';
 import { LeadsWebhookService } from '../services/leads-webhook.service';
-import { IncomingLeadWebhookDto } from '../dto/incoming-lead-webhook.dto';
 
 // Deliberately NO JwtAuthGuard here — this is hit directly by each
 // platform's/RM's own backend, which has no way to do a login flow.
@@ -22,7 +21,10 @@ export class LeadsWebhookController {
   @HttpCode(HttpStatus.OK)
   async receive(
     @Param('token') token: string,
-    @Body() payload: IncomingLeadWebhookDto,
+    // Typed as a plain object on purpose: the global ValidationPipe skips
+    // it, so a platform sending fields we don't know isn't rejected (a
+    // rejected webhook is a lost lead). Validated leniently in parsePayload.
+    @Body() body: Record<string, unknown>,
     @Headers('x-webhook-secret') webhookSecret?: string,
   ) {
     const integration = await this.leadsWebhookService.findByToken(token);
@@ -42,9 +44,11 @@ export class LeadsWebhookController {
       webhookSecret,
     );
 
-    // ingest() is responsible for: saving rawPayload no matter what,
-    // then creating a structured Lead only if fullName/phone are
-    // present, and deduping on [source, sourceLeadId].
-    return this.leadsWebhookService.ingest(integration, payload);
+    // parsePayload() refuses the request only when fullName/phone are
+    // unusable. ingest() stores the full original body as rawPayload and
+    // dedupes — on [source, sourceLeadId] when sent, and on phone number
+    // against every existing lead in the org.
+    const parsed = await this.leadsWebhookService.parsePayload(body);
+    return this.leadsWebhookService.ingest(integration, parsed, body);
   }
 }

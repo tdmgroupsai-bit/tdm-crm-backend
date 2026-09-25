@@ -11,8 +11,14 @@ import {
 // This is the exact shape handed to every RM as "the format we need."
 // Only fullName and phone are required — a lead missing everything
 // else is still worth saving; a lead missing name/phone is not
-// actionable and should be rejected.
+// actionable and should be rejected. Validated leniently by
+// LeadsWebhookService.parsePayload (not the global ValidationPipe):
+// unknown fields are ignored and an invalid optional value is dropped,
+// both kept in the lead's rawPayload.
 export class IncomingLeadWebhookDto {
+  // No longer in the format shared with RMs — the CRM assigns its own lead
+  // id (leadNumber). Still read when a platform sends it, to dedupe its
+  // webhook retries.
   @IsOptional()
   @IsString()
   sourceLeadId?: string;
@@ -66,8 +72,8 @@ export class IncomingLeadWebhookDto {
   @IsString()
   message?: string;
 
-  // When the platform says the enquiry happened. Falls back to
-  // server-side createdAt if omitted.
+  // No longer in the format shared with RMs — the CRM stamps the arrival
+  // time itself when this is omitted. Still accepted if a platform sends it.
   @IsOptional()
   @IsDateString()
   receivedAt?: string;

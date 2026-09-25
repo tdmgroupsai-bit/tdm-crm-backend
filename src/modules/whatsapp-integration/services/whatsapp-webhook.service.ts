@@ -11,6 +11,7 @@ import {
 import { timingSafeEqual } from 'crypto';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { LeadAllocationService } from '../../lead-ingestion/services/lead-allocation.service';
+import { LeadDedupService, normalizePhone } from '../../lead-ingestion/services/lead-dedup.service';
 
 interface MetaMessage {
   id: string;
@@ -57,6 +58,7 @@ export class WhatsAppWebhookService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly allocationService: LeadAllocationService,
+    private readonly dedupService: LeadDedupService,
   ) {}
 
   findBySlug(slug: string): Promise<WhatsAppIntegration | null> {
@@ -136,10 +138,14 @@ export class WhatsAppWebhookService {
   }
 
   /**
-   * Dedupes on (source=WHATSAPP, sourceLeadId=wa_id): every inbound message
-   * from the same WhatsApp number lands on the same Lead. First message from
-   * a number creates the Lead and runs it through the normal
-   * autopilot/round-robin allocator, exactly like every other channel.
+   * Every inbound message from the same person lands on the same Lead:
+   * matched on (source=WHATSAPP, sourceLeadId=wa_id) first, then by phone
+   * number against leads from any other channel — so a 99acres lead who
+   * later messages on WhatsApp gets the chat on their existing lead. The
+   * first WhatsApp contact from someone already in the CRM, or a message
+   * from a lost lead, counts as a re-enquiry (logged, and a lost lead is
+   * reopened). Only a number never seen before creates a new Lead, run
+   * through the normal autopilot/round-robin allocator like every channel.
    */
   private async findOrCreateLead(
     integration: WhatsAppIntegration,
@@ -147,10 +153,26 @@ export class WhatsAppWebhookService {
     phone: string,
     profileName?: string,
   ) {
-    const existing = await this.prisma.lead.findUnique({
-      where: { source_sourceLeadId: { source: LeadSource.WHATSAPP, sourceLeadId: waId } },
-    });
-    if (existing) return existing;
+    const existing =
+      (await this.prisma.lead.findUnique({
+        where: { source_sourceLeadId: { source: LeadSource.WHATSAPP, sourceLeadId: waId } },
+      })) ?? (await this.dedupService.findExistingByPhone(integration.organizationId, phone));
+
+    if (existing) {
+      const hasThread = await this.prisma.whatsAppMessage.findFirst({
+        where: { leadId: existing.id },
+        select: { id: true },
+      });
+      if (!hasThread || existing.status === LeadStatus.LOST) {
+        const { lead } = await this.dedupService.recordReEnquiry(existing, {
+          source: LeadSource.WHATSAPP,
+          channel: 'WhatsApp',
+          details: { waId, profileName: profileName ?? null },
+        });
+        return lead;
+      }
+      return existing;
+    }
 
     const assignedToId = await this.allocationService.selectAssignee(integration.organizationId, null);
 
@@ -161,6 +183,7 @@ export class WhatsAppWebhookService {
         sourceLeadId: waId,
         fullName: profileName?.trim() || `WhatsApp ${phone}`,
         phone,
+        phoneNormalized: normalizePhone(phone),
         receivedAt: new Date(),
         status: assignedToId ? LeadStatus.ASSIGNED : LeadStatus.NEW,
         assignedToId,
