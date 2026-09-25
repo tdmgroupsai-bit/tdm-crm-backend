@@ -12,6 +12,7 @@ import { PrismaService } from '../../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
 import { MailService } from '../../../mail/mail.service';
 import { VerificationService } from '../../../verification/verification.service';
+import { UserDeletionService } from '../../../../common/services/user-deletion.service';
 import { CreateManagerDto } from '../dto/create-manager.dto';
 import { UpdateManagerDto } from '../dto/update-manager.dto';
 import { DeleteManagerDto } from '../dto/delete-manager.dto';
@@ -25,6 +26,7 @@ export class ManagersService {
     private readonly configService: ConfigService,
     private readonly mailService: MailService,
     private readonly verificationService: VerificationService,
+    private readonly userDeletionService: UserDeletionService,
   ) {}
 
   private buildVerifyUrl(token: string): string {
@@ -245,22 +247,9 @@ export class ManagersService {
 
   async deleteManager(actor: AuthenticatedUser, id: string, dto: DeleteManagerDto) {
     this.assertAdmin(actor);
-    await this.getOrgScopedManager(actor, id);
+    const manager = await this.getOrgScopedManager(actor, id);
 
-    await this.prisma.$transaction([
-      this.prisma.user.update({
-        where: { id },
-        data: { isDeleted: true, deletedAt: new Date(), isActive: false },
-      }),
-      this.prisma.userAuditLog.create({
-        data: {
-          action: 'ADMIN_DELETED', // reused enum value — see note on Manager-specific actions
-          performedById: actor.userId,
-          targetUserId: id,
-          reason: dto.reason,
-        },
-      }),
-    ]);
+    await this.userDeletionService.hardDeleteUser(manager, actor.userId, dto.reason);
 
     return { message: 'Manager deleted successfully', id };
   }

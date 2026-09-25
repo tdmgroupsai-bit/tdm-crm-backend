@@ -11,6 +11,7 @@ import { PrismaService } from '../../../../prisma/prisma.service';
 import { CreateUserDto } from '../dto/create-user.dto';
 import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
 import { DeleteUserDto } from '../dto/delete-user.dto';
+import { UserDeletionService } from '../../../../common/services/user-deletion.service';
 
 
 const SALT_ROUNDS = 12;
@@ -27,7 +28,10 @@ const CREATION_MATRIX: Record<UserRole, UserRole[]> = {
 
 @Injectable()
 export class UsersService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly userDeletionService: UserDeletionService,
+  ) {}
 
   private sanitize(user: User): Omit<User, 'passwordHash'> {
     const { passwordHash, ...rest } = user;
@@ -149,20 +153,7 @@ export class UsersService {
     throw new ForbiddenException('Cannot delete your own account via this endpoint');
   }
 
-  await this.prisma.$transaction([
-    this.prisma.user.update({
-      where: { id },
-      data: { isDeleted: true, deletedAt: new Date(), isActive: false },
-    }),
-    this.prisma.userAuditLog.create({
-      data: {
-        action: 'ADMIN_DELETED',
-        performedById: actor.userId,
-        targetUserId: id,
-        reason: dto.reason,
-      },
-    }),
-  ]);
+  await this.userDeletionService.hardDeleteUser(target, actor.userId, dto.reason);
 
   return { message: 'Admin account deleted successfully', id };
 }
