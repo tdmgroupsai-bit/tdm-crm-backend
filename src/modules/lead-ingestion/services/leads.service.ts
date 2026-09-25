@@ -15,6 +15,12 @@ import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
 import { UpdateLeadFollowUpDto } from '../dto/update-lead-followup.dto';
 import { LeadAllocationService } from './lead-allocation.service';
 import { formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
+import { LeadNotificationsService } from './lead-notifications.service';
+
+// Roles that only ever see the leads assigned to them (everyone else sees the
+// whole org's leads) — shared by the lead list and its "new leads" dot so
+// the two always agree.
+const INDIVIDUAL_CONTRIBUTOR_ROLES: UserRole[] = [UserRole.AGENT, UserRole.PRESALES, UserRole.POSTSALES];
 
 @Injectable()
 export class LeadsService {
@@ -24,6 +30,7 @@ export class LeadsService {
     private readonly prisma: PrismaService,
     private readonly allocationService: LeadAllocationService,
     private readonly dedupService: LeadDedupService,
+    private readonly leadNotifications: LeadNotificationsService,
   ) {}
 
   /**
@@ -98,6 +105,12 @@ export class LeadsService {
       },
     });
 
+    await this.leadNotifications.notifyCaptured(lead, `manual entry by ${actor.email}`, actor.userId);
+    await this.leadNotifications.notifyAssigned(lead, {
+      how: dto.assignedToId ? `assigned by ${actor.email}` : `auto-assigned (added manually by ${actor.email})`,
+      actorId: actor.userId,
+    });
+
     return { ...lead, deduplicated: false, reopened: false };
   }
 
@@ -158,6 +171,9 @@ export class LeadsService {
       },
     });
 
+    await this.leadNotifications.notifyCaptured(lead, formatSourceLabel(dto.source));
+    await this.leadNotifications.notifyAssigned(lead, { how: `auto-assigned from ${formatSourceLabel(dto.source)}` });
+
     return { lead, deduplicated: false };
   }
 
@@ -208,6 +224,12 @@ export class LeadsService {
       },
     });
 
+    await this.leadNotifications.notifyAssigned(updated, {
+      how: `assigned by ${actor.email}`,
+      actorId: actor.userId,
+      reassigned: wasAssigned,
+    });
+
     return updated;
   }
 
@@ -216,9 +238,7 @@ export class LeadsService {
       where: {
         organizationId: actor.organizationId,
         ...(status ? { status } : {}),
-        ...(actor.role === UserRole.AGENT || actor.role === UserRole.PRESALES || actor.role === UserRole.POSTSALES
-          ? { assignedToId: actor.userId }
-          : {}),
+        ...(INDIVIDUAL_CONTRIBUTOR_ROLES.includes(actor.role) ? { assignedToId: actor.userId } : {}),
       },
       include: {
         assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
@@ -226,6 +246,34 @@ export class LeadsService {
       },
       orderBy: { createdAt: 'desc' },
     });
+  }
+
+  /**
+   * How many leads have come in since the caller last opened the Leads list
+   * — drives the "new" dot on the Leads nav item. Admins/Managers count
+   * every new lead in the org; individual contributors count leads newly
+   * allocated to them (including reassignments), matching what `findAll`
+   * shows each of them.
+   */
+  async countUnseen(actor: AuthenticatedUser): Promise<number> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: actor.userId },
+      select: { leadsSeenAt: true },
+    });
+    if (!user) return 0;
+
+    return this.prisma.lead.count({
+      where: {
+        organizationId: actor.organizationId,
+        ...(INDIVIDUAL_CONTRIBUTOR_ROLES.includes(actor.role)
+          ? { assignedToId: actor.userId, assignedAt: { gt: user.leadsSeenAt } }
+          : { createdAt: { gt: user.leadsSeenAt } }),
+      },
+    });
+  }
+
+  async markSeen(actor: AuthenticatedUser): Promise<void> {
+    await this.prisma.user.updateMany({ where: { id: actor.userId }, data: { leadsSeenAt: new Date() } });
   }
 
   async findOne(actor: AuthenticatedUser, id: string) {
@@ -582,6 +630,11 @@ export class LeadsService {
         description: `Lost lead reassigned to ${newAssigneeName} (${reason})`,
         metadata: { previousAssigneeId: excludeUserId, newAssigneeId, reason },
       },
+    });
+
+    await this.leadNotifications.notifyAssigned(updated, {
+      how: `a lost lead handed to you for a fresh attempt (${reason})`,
+      reassigned: true,
     });
 
     return updated;

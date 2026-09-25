@@ -12,6 +12,7 @@ import { timingSafeEqual } from 'crypto';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { LeadAllocationService } from '../../lead-ingestion/services/lead-allocation.service';
 import { LeadDedupService, normalizePhone } from '../../lead-ingestion/services/lead-dedup.service';
+import { LeadNotificationsService } from '../../lead-ingestion/services/lead-notifications.service';
 
 interface MetaMessage {
   id: string;
@@ -59,6 +60,7 @@ export class WhatsAppWebhookService {
     private readonly prisma: PrismaService,
     private readonly allocationService: LeadAllocationService,
     private readonly dedupService: LeadDedupService,
+    private readonly leadNotifications: LeadNotificationsService,
   ) {}
 
   findBySlug(slug: string): Promise<WhatsAppIntegration | null> {
@@ -199,6 +201,9 @@ export class WhatsAppWebhookService {
         metadata: { assignedToId, source: LeadSource.WHATSAPP },
       },
     });
+
+    await this.leadNotifications.notifyCaptured(lead, 'WhatsApp');
+    await this.leadNotifications.notifyAssigned(lead, { how: 'auto-assigned from WhatsApp' });
 
     this.logger.log(`New WhatsApp lead ${lead.id} captured for org ${integration.organizationId}`);
 

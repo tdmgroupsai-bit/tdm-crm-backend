@@ -179,6 +179,10 @@ enum NotificationType {
   TASK_REMINDER
   TASK_ASSIGNED
   GENERIC
+  // A new lead was saved (any channel) — sent to the org's Admins and Managers.
+  LEAD_CAPTURED
+  // A lead was allocated to this user — auto, manual (re)assignment, or a lost-lead reshuffle.
+  LEAD_ASSIGNED
 }
 
 enum UserAuditAction {
@@ -373,6 +377,11 @@ model User {
   // created it (shown to admins as "temp password" until the user changes
   // it themselves via the profile page).
   isTemporaryPassword Boolean   @default(false)
+
+  // Last time this user opened the Leads list. Leads newer than this (created
+  // for Admins/Managers, assigned to them for everyone else) light up the
+  // "new" dot on the Leads nav item.
+  leadsSeenAt DateTime @default(now())
 
   isDeleted Boolean   @default(false)
   deletedAt DateTime?
@@ -611,6 +620,7 @@ model Lead {
   employeeActivities EmployeeActivity[]
   tasks              Task[]
   attendanceReports  AttendanceLead[]
+  notifications      Notification[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1020,9 +1030,10 @@ model TaskReminder {
   @@map("task_reminders")
 }
 
-// In-app notification shown to a user — today only TASK_REMINDER (created by
-// the cron job in NotificationsService when a TaskReminder fires), but kept
-// generic (GENERIC type) for any future non-task notification.
+// In-app notification shown to a user: task reminders (created by the cron
+// job in NotificationsService when a TaskReminder fires) and assignments,
+// lead capture/allocation (LeadNotificationsService), and GENERIC one-offs.
+// taskId / leadId point the bell at what the notification is about.
 model Notification {
   id             String       @id @default(uuid())
   organizationId String
@@ -1038,11 +1049,15 @@ model Notification {
   taskId String?
   task   Task?   @relation(fields: [taskId], references: [id], onDelete: SetNull)
 
+  leadId String?
+  lead   Lead?   @relation(fields: [leadId], references: [id], onDelete: SetNull)
+
   isRead Boolean @default(false)
 
   createdAt DateTime @default(now())
 
   @@index([userId, isRead, createdAt])
   @@index([taskId])
+  @@index([leadId])
   @@map("notifications")
 }

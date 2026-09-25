@@ -7,6 +7,7 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { IncomingLeadWebhookDto } from '../dto/incoming-lead-webhook.dto';
 import { LeadAllocationService } from './lead-allocation.service';
 import { formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
+import { LeadNotificationsService } from './lead-notifications.service';
 
 // Without these there's no one to call back, so the lead can't be saved.
 const REQUIRED_FIELDS: (keyof IncomingLeadWebhookDto)[] = ['fullName', 'phone'];
@@ -52,6 +53,7 @@ export class LeadsWebhookService {
     private readonly prisma: PrismaService,
     private readonly allocationService: LeadAllocationService,
     private readonly dedupService: LeadDedupService,
+    private readonly leadNotifications: LeadNotificationsService,
   ) {}
 
   async findByToken(token: string): Promise<PlatformIntegration | null> {
@@ -225,6 +227,9 @@ export class LeadsWebhookService {
         metadata: { assignedToId, source, integrationPlatform: integration.platform, projectId: projectId ?? null },
       },
     });
+
+    await this.leadNotifications.notifyCaptured(lead, formatSourceLabel(source));
+    await this.leadNotifications.notifyAssigned(lead, { how: `auto-assigned from ${formatSourceLabel(source)}` });
 
     return { status: 'created' as const, leadId: lead.id, assignedToId, source, ...warnings };
   }

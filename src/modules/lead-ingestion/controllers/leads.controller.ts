@@ -136,6 +136,25 @@ export class LeadsController {
     return this.leadsService.getTeamPerformance(actor);
   }
 
+  // Declared before `GET :id` so "unseen-count" isn't captured as a lead id.
+  @Get('unseen-count')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary: 'Count leads that arrived since the caller last opened the Leads list (for the "new leads" nav dot)',
+  })
+  countUnseen(@CurrentUser() actor: AuthenticatedUser) {
+    return this.leadsService.countUnseen(actor);
+  }
+
+  @Patch('seen')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: 'Mark the Leads list as seen by the caller (clears the "new leads" nav dot)' })
+  markSeen(@CurrentUser() actor: AuthenticatedUser) {
+    return this.leadsService.markSeen(actor);
+  }
+
   @Get()
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('access-token')

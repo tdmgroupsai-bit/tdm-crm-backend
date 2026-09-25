@@ -158,6 +158,7 @@ export class LeadDedupService {
           message: `${lead.fullName} (${formatLeadNumber(lead.leadNumber)}) enquired again via ${enquiry.channel}${
             reopened ? ' — the lead has been reopened and is in your pipeline again' : ''
           }.`,
+          leadId: lead.id,
         },
       });
     }
