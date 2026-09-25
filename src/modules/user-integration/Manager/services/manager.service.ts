@@ -72,6 +72,7 @@ export class ManagerService {
         passwordHash,
         firstName: dto.firstName,
         lastName: dto.lastName,
+        phone: dto.phone,
         role: dto.role,
         managerId: actor.userId,
         createdById: actor.userId,
@@ -186,6 +187,7 @@ export class ManagerService {
       data: {
         ...(dto.firstName !== undefined ? { firstName: dto.firstName } : {}),
         ...(dto.lastName !== undefined ? { lastName: dto.lastName } : {}),
+        ...(dto.phone !== undefined ? { phone: dto.phone } : {}),
         ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
       },
     });

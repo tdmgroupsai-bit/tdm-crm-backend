@@ -1,6 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { UserRole } from '@prisma/client';
-import { IsEmail, IsEnum, IsNotEmpty, IsOptional, IsString, MinLength } from 'class-validator';
+import { IsEmail, IsEnum, IsNotEmpty, IsOptional, IsString, Matches, MinLength } from 'class-validator';
 
 export class CreateUserDto {
   @ApiProperty({ example: 'agent@demorealty.com' })
@@ -20,6 +20,10 @@ export class CreateUserDto {
   @IsNotEmpty()
   @IsString()
   lastName!: string;
+
+  @ApiProperty({ example: '+919876543210' })
+  @Matches(/^\+?[0-9]{7,15}$/, { message: 'phone must be a valid phone number' })
+  phone!: string;
 
   @ApiProperty({ enum: UserRole, example: UserRole.AGENT })
   @IsEnum(UserRole)

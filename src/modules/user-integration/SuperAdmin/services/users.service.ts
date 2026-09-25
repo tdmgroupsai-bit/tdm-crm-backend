@@ -77,6 +77,7 @@ export class UsersService {
         passwordHash,
         firstName: dto.firstName,
         lastName: dto.lastName,
+        phone: dto.phone,
         role: dto.role,
         createdById: actor.userId,
         managerId,

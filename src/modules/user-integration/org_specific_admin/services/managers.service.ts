@@ -87,6 +87,7 @@ export class ManagersService {
           passwordHash,
           firstName: dto.firstName,
           lastName: dto.lastName,
+          phone: dto.phone,
           role: UserRole.MANAGER,
           createdById: actor.userId,
           isVerified: false,
@@ -160,6 +161,7 @@ export class ManagersService {
         email: true,
         firstName: true,
         lastName: true,
+        phone: true,
         isActive: true,
         isVerified: true,
         verifiedAt: true,
@@ -197,6 +199,7 @@ export class ManagersService {
         email: dto.email,
         firstName: dto.firstName,
         lastName: dto.lastName,
+        phone: dto.phone,
       },
     });
   }

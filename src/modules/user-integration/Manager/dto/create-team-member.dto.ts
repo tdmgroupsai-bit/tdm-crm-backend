@@ -1,4 +1,4 @@
-import { IsEmail, IsIn, IsOptional, IsString, IsUUID, MinLength, IsArray } from 'class-validator';
+import { IsEmail, IsIn, IsOptional, IsString, IsUUID, Matches, MinLength, IsArray } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { UserRole } from '@prisma/client';
 
@@ -21,6 +21,9 @@ export class CreateTeamMemberDto {
 
   @IsString()
   lastName!: string;
+
+  @Matches(/^\+?[0-9]{7,15}$/, { message: 'phone must be a valid phone number' })
+  phone!: string;
 
   @IsIn([UserRole.AGENT, UserRole.PRESALES, UserRole.POSTSALES])
   role!: UserRole;

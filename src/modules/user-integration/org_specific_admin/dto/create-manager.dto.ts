@@ -1,6 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsEmail, IsNotEmpty, IsString, MinLength } from 'class-validator';
+import { IsEmail, IsNotEmpty, IsString, Matches, MinLength } from 'class-validator';
 
 export class CreateManagerDto {
   // Lower-cased on the way in: login looks the account up by
@@ -24,4 +24,8 @@ export class CreateManagerDto {
   @IsNotEmpty()
   @IsString()
   lastName!: string;
+
+  @ApiProperty({ example: '+919876543210' })
+  @Matches(/^\+?[0-9]{7,15}$/, { message: 'phone must be a valid phone number' })
+  phone!: string;
 }
