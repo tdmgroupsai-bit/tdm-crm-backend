@@ -1,55 +1,24 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { LeadSource, PlotSizeUnit } from '@prisma/client';
-import {
-  IsArray,
-  IsBoolean,
-  IsEnum,
-  IsNumber,
-  IsOptional,
-  IsString,
-  Min,
-} from 'class-validator';
+import { Transform } from 'class-transformer';
+import { IsNotEmpty, IsString } from 'class-validator';
+import { ProjectFieldsDto, trim } from './project-fields.dto';
 
-export class CreateProjectDto {
+export class CreateProjectDto extends ProjectFieldsDto {
   @ApiProperty({ required: true, example: 'Sunrise Meadows Phase 2' })
+  @Transform(trim)
   @IsString()
+  @IsNotEmpty()
   name!: string;
 
-  @ApiProperty({ required: false, example: '3BHK residential plots near the ring road' })
-  @IsOptional()
+  @ApiProperty({ required: true, example: 'Super Corridor', description: 'Zone / area as written in the agent\'s rate list' })
+  @Transform(trim)
   @IsString()
-  description?: string;
+  @IsNotEmpty()
+  zone!: string;
 
-  @ApiProperty({ required: false, example: 'Bicholi Mardana, Indore' })
-  @IsOptional()
+  @ApiProperty({ required: true, example: 'Bicholi Mardana, Indore', description: 'Micro-location of the project' })
+  @Transform(trim)
   @IsString()
-  location?: string;
-
-  @ApiProperty({ required: false, example: 4500000 })
-  @IsOptional()
-  @IsNumber()
-  @Min(0)
-  price?: number;
-
-  @ApiProperty({ required: false, example: 1200 })
-  @IsOptional()
-  @IsNumber()
-  @Min(0)
-  plotSize?: number;
-
-  @ApiProperty({ enum: PlotSizeUnit, required: false, default: PlotSizeUnit.SQFT })
-  @IsOptional()
-  @IsEnum(PlotSizeUnit)
-  plotSizeUnit?: PlotSizeUnit;
-
-  @ApiProperty({ enum: LeadSource, isArray: true, required: false, example: ['NINETYNINE_ACRES', 'HOUSING_COM'] })
-  @IsOptional()
-  @IsArray()
-  @IsEnum(LeadSource, { each: true })
-  activePlatforms?: LeadSource[];
-
-  @ApiProperty({ required: false, default: true })
-  @IsOptional()
-  @IsBoolean()
-  isActive?: boolean;
+  @IsNotEmpty()
+  location!: string;
 }

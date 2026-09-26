@@ -12,6 +12,7 @@ import { PrismaService } from '../../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
 import { MailService } from '../../../mail/mail.service';
 import { VerificationService } from '../../../verification/verification.service';
+import { EmailChangeService } from '../../../verification/email-change.service';
 import { UserDeletionService } from '../../../../common/services/user-deletion.service';
 import { CreateManagerDto } from '../dto/create-manager.dto';
 import { UpdateManagerDto } from '../dto/update-manager.dto';
@@ -26,6 +27,7 @@ export class ManagersService {
     private readonly configService: ConfigService,
     private readonly mailService: MailService,
     private readonly verificationService: VerificationService,
+    private readonly emailChangeService: EmailChangeService,
     private readonly userDeletionService: UserDeletionService,
   ) {}
 
@@ -180,12 +182,15 @@ export class ManagersService {
 
   async updateManager(actor: AuthenticatedUser, id: string, dto: UpdateManagerDto) {
     this.assertAdmin(actor);
-    await this.getOrgScopedManager(actor, id);
+    const manager = await this.getOrgScopedManager(actor, id);
 
-    if (dto.email) {
+    // Re-sending the current address must not reset verification.
+    const emailChanged = dto.email !== undefined && dto.email !== manager.email.toLowerCase();
+
+    if (emailChanged) {
       const existing = await this.prisma.user.findUnique({
         where: {
-          organizationId_email: { organizationId: actor.organizationId, email: dto.email },
+          organizationId_email: { organizationId: actor.organizationId, email: dto.email! },
         },
       });
       if (existing && existing.id !== id) {
@@ -193,15 +198,21 @@ export class ManagersService {
       }
     }
 
-    return this.prisma.user.update({
+    const updated = await this.prisma.user.update({
       where: { id },
       data: {
-        email: dto.email,
         firstName: dto.firstName,
         lastName: dto.lastName,
         phone: dto.phone,
       },
     });
+
+    if (!emailChanged) {
+      return updated;
+    }
+
+    const { user, emailDelivery } = await this.emailChangeService.changeEmail(id, dto.email!);
+    return { ...user, emailDelivery };
   }
 
   async deactivateManager(actor: AuthenticatedUser, id: string) {
@@ -250,9 +261,10 @@ export class ManagersService {
 
   async deleteManager(actor: AuthenticatedUser, id: string, dto: DeleteManagerDto) {
     this.assertAdmin(actor);
-    const manager = await this.getOrgScopedManager(actor, id);
+    await this.getOrgScopedManager(actor, id);
 
-    await this.userDeletionService.hardDeleteUser(manager, actor.userId, dto.reason);
+    const manager = await this.userDeletionService.getDeletableUser(actor, id);
+    await this.userDeletionService.deleteUser(actor, manager, dto);
 
     return { message: 'Manager deleted successfully', id };
   }

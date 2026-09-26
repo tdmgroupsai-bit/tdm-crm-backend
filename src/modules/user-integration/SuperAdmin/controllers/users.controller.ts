@@ -1,5 +1,5 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../../common/guards/roles.guard';
@@ -26,8 +26,9 @@ export class UsersController {
   @Get()
   @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.MANAGER)
   @ApiOperation({ summary: 'List users scoped to the caller organization (and team, for Managers)' })
-  findAll(@CurrentUser() actor: AuthenticatedUser) {
-    return this.usersService.findAll(actor);
+  @ApiQuery({ name: 'deleted', required: false, description: '"true" lists deleted (archived) accounts instead — Admins only' })
+  findAll(@CurrentUser() actor: AuthenticatedUser, @Query('deleted') deleted?: string) {
+    return this.usersService.findAll(actor, deleted === 'true');
   }
 
   @Get(':id')
@@ -43,14 +44,30 @@ export class UsersController {
     return this.usersService.deactivate(actor, id);
   }
 
+  @Patch(':id/reactivate')
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @ApiOperation({ summary: 'Reactivate a deactivated user account' })
+  reactivate(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
+    return this.usersService.reactivate(actor, id);
+  }
+
+  @Get(':id/deletion-impact')
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @ApiOperation({ summary: 'What deleting this user would hand over (open leads, tasks, team) and who can take it' })
+  deletionImpact(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
+    return this.usersService.getDeletionImpact(actor, id);
+  }
+
   @Delete(':id')
-  @Roles(UserRole.SUPER_ADMIN)
-  @ApiOperation({ summary: 'Soft-delete an Admin account (Super Admin only)' })
-  deleteAdmin(
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @ApiOperation({
+    summary: 'Delete a user — hands over their open work, archives the account and frees the email for re-use',
+  })
+  remove(
     @CurrentUser() actor: AuthenticatedUser,
     @Param('id') id: string,
     @Body() dto: DeleteUserDto,
   ) {
-    return this.usersService.deleteAdmin(actor, id, dto);
+    return this.usersService.deleteUser(actor, id, dto);
   }
 }

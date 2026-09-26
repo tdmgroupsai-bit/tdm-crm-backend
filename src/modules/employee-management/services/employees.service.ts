@@ -3,6 +3,9 @@ import * as bcrypt from 'bcrypt';
 import { LeadStatus, NotificationType, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import { stripDeletedMarker } from '../../../common/services/user-deletion.service';
+import { EmailDeliveryStatus } from '../../mail/mail.service';
+import { EmailChangeService } from '../../verification/email-change.service';
 import { AttendanceService } from './attendance.service';
 import { TargetsService } from './targets.service';
 import { UpdateProfileDto, UpdateEmployeeCodeDto, ChangeEmailDto, ChangePasswordDto } from '../dto/update-profile.dto';
@@ -39,6 +42,8 @@ interface EmployeeProfile {
   isTemporaryPassword: boolean;
   managerId: string | null;
   managerName: string | null;
+  /** Set once the account has been deleted — its history stays viewable to Admins. */
+  deletedAt: Date | null;
 }
 
 const ALL_STATUSES: LeadStatus[] = [
@@ -55,6 +60,7 @@ export class EmployeesService {
     private readonly prisma: PrismaService,
     private readonly attendanceService: AttendanceService,
     private readonly targetsService: TargetsService,
+    private readonly emailChangeService: EmailChangeService,
   ) {}
 
   async getSummary(actor: AuthenticatedUser, employeeId: string): Promise<EmployeeSummary> {
@@ -143,10 +149,10 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
     return {
       userId: employee.id,
       fullName: `${employee.firstName} ${employee.lastName}`,
-      email: employee.email,
+      email: stripDeletedMarker(employee.email),
       role: employee.role,
       phone: employee.phone,
-      employeeCode: employee.employeeCode,
+      employeeCode: employee.employeeCode && stripDeletedMarker(employee.employeeCode),
       photoUrl: employee.photoUrl,
       joiningDate: employee.createdAt,
       isActive: employee.isActive,
@@ -154,6 +160,7 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
       isTemporaryPassword: employee.isTemporaryPassword,
       managerId: employee.managerId,
       managerName: employee.manager ? `${employee.manager.firstName} ${employee.manager.lastName}` : null,
+      deletedAt: employee.isDeleted ? employee.deletedAt : null,
     };
   }
 
@@ -293,12 +300,24 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
     return this.getProfile(actor, actor.userId);
   }
 
-  async changeEmail(actor: AuthenticatedUser, dto: ChangeEmailDto): Promise<EmployeeProfile> {
+  /**
+   * Switches the login email and sends a verification link to the new address;
+   * the account shows as unverified until it is clicked. Re-submitting the
+   * current address while still unverified just resends the link.
+   */
+  async changeEmail(
+    actor: AuthenticatedUser,
+    dto: ChangeEmailDto,
+  ): Promise<EmployeeProfile & { emailDelivery: EmailDeliveryStatus }> {
     const user = await this.prisma.user.findUniqueOrThrow({ where: { id: actor.userId } });
 
     const passwordMatches = await bcrypt.compare(dto.currentPassword, user.passwordHash);
     if (!passwordMatches) {
       throw new UnauthorizedException('Current password is incorrect');
+    }
+
+    if (dto.newEmail === user.email.toLowerCase() && user.isVerified) {
+      throw new BadRequestException('This is already your verified email address');
     }
 
     const existing = await this.prisma.user.findUnique({
@@ -308,20 +327,19 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
       throw new ConflictException('A user with this email already exists in your organization');
     }
 
-    await this.prisma.$transaction([
-      this.prisma.user.update({ where: { id: actor.userId }, data: { email: dto.newEmail } }),
-      this.prisma.notification.create({
-        data: {
-          organizationId: actor.organizationId,
-          userId: actor.userId,
-          type: NotificationType.GENERIC,
-          title: 'Email updated',
-          message: `Your login email was changed to ${dto.newEmail}.`,
-        },
-      }),
-    ]);
+    const { emailDelivery } = await this.emailChangeService.changeEmail(actor.userId, dto.newEmail);
 
-    return this.getProfile(actor, actor.userId);
+    await this.prisma.notification.create({
+      data: {
+        organizationId: actor.organizationId,
+        userId: actor.userId,
+        type: NotificationType.GENERIC,
+        title: 'Email updated',
+        message: `Your login email was changed to ${dto.newEmail}. Verify it using the link sent there before your next sign-in.`,
+      },
+    });
+
+    return { ...(await this.getProfile(actor, actor.userId)), emailDelivery };
   }
 
   async changePassword(actor: AuthenticatedUser, dto: ChangePasswordDto): Promise<{ success: boolean }> {

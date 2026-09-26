@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   Patch,
@@ -20,6 +21,7 @@ import { UpdateTeamMemberDto } from '../dto/update-team-member.dto';
 import { TeamMemberQueryDto } from '../dto/team-member-query.dto';
 import { AssignToProjectDto } from '../dto/assign-to-project.dto';
 import { AssignLeadToTeamMemberDto } from '../dto/assign-lead-to-team-member.dto';
+import { DeleteUserDto } from '../../SuperAdmin/dto/delete-user.dto';
 
 // Managers create/manage their own AGENT, PRESALES, and POSTSALES team
 // members. ADMIN/SUPER_ADMIN can also hit these endpoints (e.g. support,
@@ -69,6 +71,20 @@ export class ManagerController {
   @ApiOperation({ summary: "Resend a team member's verification email with a fresh 24-hour link" })
   resendVerification(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
     return this.managerService.resendVerification(actor, id);
+  }
+
+  @Get('team-members/:id/deletion-impact')
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: 'What deleting a team member would hand over (open leads, tasks) and who can take it' })
+  deletionImpact(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
+    return this.managerService.getTeamMemberDeletionImpact(actor, id);
+  }
+
+  @Delete('team-members/:id')
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: 'Delete a team member — their open leads and tasks go to the chosen teammate' })
+  remove(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: DeleteUserDto) {
+    return this.managerService.deleteTeamMember(actor, id, dto);
   }
 
   @Post('team-members/:id/projects')

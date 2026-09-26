@@ -11,10 +11,10 @@ import { PrismaService } from '../../../../prisma/prisma.service';
 import { CreateUserDto } from '../dto/create-user.dto';
 import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
 import { DeleteUserDto } from '../dto/delete-user.dto';
-import { UserDeletionService } from '../../../../common/services/user-deletion.service';
-
+import { stripDeletedMarker, UserDeletionService } from '../../../../common/services/user-deletion.service';
 
 const SALT_ROUNDS = 12;
+const PRIVILEGED_ROLES: UserRole[] = [UserRole.SUPER_ADMIN, UserRole.ADMIN];
 
 // Which roles a given role is permitted to create.
 const CREATION_MATRIX: Record<UserRole, UserRole[]> = {
@@ -35,7 +35,7 @@ export class UsersService {
 
   private sanitize(user: User): Omit<User, 'passwordHash'> {
     const { passwordHash, ...rest } = user;
-    return rest;
+    return { ...rest, email: stripDeletedMarker(rest.email) };
   }
 
   async createUser(actor: AuthenticatedUser, dto: CreateUserDto): Promise<Omit<User, 'passwordHash'>> {
@@ -87,13 +87,25 @@ export class UsersService {
     return this.sanitize(created);
   }
 
-  async findAll(actor: AuthenticatedUser): Promise<Omit<User, 'passwordHash'>[]> {
+  /**
+   * Lists the org's users (a Manager only sees their own team). `deleted`
+   * switches to the archive of deleted accounts, Admin-only, so their
+   * history (attendance, leads, activity) can still be opened.
+   */
+  async findAll(actor: AuthenticatedUser, deleted = false): Promise<Omit<User, 'passwordHash'>[]> {
+    if (deleted && !PRIVILEGED_ROLES.includes(actor.role)) {
+      throw new ForbiddenException('Only Admins or Super Admins can view deleted users');
+    }
+
     const where =
       actor.role === UserRole.MANAGER
-        ? { organizationId: actor.organizationId, managerId: actor.userId }
-        : { organizationId: actor.organizationId };
+        ? { organizationId: actor.organizationId, managerId: actor.userId, isDeleted: deleted }
+        : { organizationId: actor.organizationId, isDeleted: deleted };
 
-    const users = await this.prisma.user.findMany({ where, orderBy: { createdAt: 'desc' } });
+    const users = await this.prisma.user.findMany({
+      where,
+      orderBy: deleted ? { deletedAt: 'desc' } : { createdAt: 'desc' },
+    });
     return users.map((u: User) => this.sanitize(u));
   }
 
@@ -111,52 +123,62 @@ export class UsersService {
     return this.sanitize(user);
   }
 
-  async deactivate(actor: AuthenticatedUser, id: string): Promise<Omit<User, 'passwordHash'>> {
-    const target = await this.findOne(actor, id);
-
-    if (!([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role)) {
-      throw new ForbiddenException('Only Admins or Super Admins can deactivate users');
+  private async findManageable(actor: AuthenticatedUser, id: string) {
+    if (!PRIVILEGED_ROLES.includes(actor.role)) {
+      throw new ForbiddenException('Only Admins or Super Admins can change account status');
     }
 
-    const updated = await this.prisma.user.update({
-      where: { id: target.id },
-      data: { isActive: false },
-    });
+    const target = await this.findOne(actor, id);
+    if (target.isDeleted) {
+      throw new NotFoundException('User not found');
+    }
+    if (target.id === actor.userId) {
+      throw new ForbiddenException('You cannot change the status of your own account');
+    }
+    return target;
+  }
+
+  async deactivate(actor: AuthenticatedUser, id: string): Promise<Omit<User, 'passwordHash'>> {
+    const target = await this.findManageable(actor, id);
+    if (!target.isActive) {
+      throw new ConflictException('User is already deactivated');
+    }
+
+    const [updated] = await this.prisma.$transaction([
+      this.prisma.user.update({ where: { id: target.id }, data: { isActive: false } }),
+      this.prisma.userAuditLog.create({
+        data: { action: 'ADMIN_DEACTIVATED', performedById: actor.userId, targetUserId: target.id },
+      }),
+    ]);
 
     return this.sanitize(updated);
   }
 
- async deleteAdmin(actor: AuthenticatedUser, id: string, dto: DeleteUserDto) {
-  // Only Super Admins reach here (enforced by @Roles at the route),
-  // but re-check in the service too — never trust the guard alone for a destructive op.
-  if (actor.role !== UserRole.SUPER_ADMIN) {
-    throw new ForbiddenException('Only a Super Admin can delete an Admin account');
+  async reactivate(actor: AuthenticatedUser, id: string): Promise<Omit<User, 'passwordHash'>> {
+    const target = await this.findManageable(actor, id);
+    if (target.isActive) {
+      throw new ConflictException('User is already active');
+    }
+
+    const [updated] = await this.prisma.$transaction([
+      this.prisma.user.update({ where: { id: target.id }, data: { isActive: true } }),
+      this.prisma.userAuditLog.create({
+        data: { action: 'ADMIN_REACTIVATED', performedById: actor.userId, targetUserId: target.id },
+      }),
+    ]);
+
+    return this.sanitize(updated);
   }
 
-  const target = await this.prisma.user.findUnique({ where: { id } });
-
-  if (!target || target.isDeleted) {
-    throw new NotFoundException('User not found');
+  /** What deleting this user would hand over, and to whom it can go — drives the delete dialog. */
+  async getDeletionImpact(actor: AuthenticatedUser, id: string) {
+    const target = await this.userDeletionService.getDeletableUser(actor, id);
+    return this.userDeletionService.getImpact(actor, target);
   }
 
-  // Enforce role hierarchy: this endpoint only deletes Admins, not other Super Admins or Managers
-  if (target.role !== UserRole.ADMIN) {
-    throw new ForbiddenException('This endpoint can only delete accounts with the Admin role');
+  async deleteUser(actor: AuthenticatedUser, id: string, dto: DeleteUserDto) {
+    const target = await this.userDeletionService.getDeletableUser(actor, id);
+    await this.userDeletionService.deleteUser(actor, target, dto);
+    return { message: 'User deleted successfully', id };
   }
-
-  // Enforce org scoping — a Super Admin should only delete Admins within their own organization
-  if (target.organizationId !== actor.organizationId) {
-    throw new ForbiddenException('Cannot delete an Admin outside your organization');
-  }
-
-  // Prevent a Super Admin from deleting themself via this route
-  if (target.id === actor.userId) {
-    throw new ForbiddenException('Cannot delete your own account via this endpoint');
-  }
-
-  await this.userDeletionService.hardDeleteUser(target, actor.userId, dto.reason);
-
-  return { message: 'Admin account deleted successfully', id };
-}
-
 }

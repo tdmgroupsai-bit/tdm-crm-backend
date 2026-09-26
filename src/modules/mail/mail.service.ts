@@ -42,6 +42,14 @@ interface TeamMemberInviteParams {
   verifyUrl: string;
 }
 
+interface EmailChangeVerificationParams {
+  to: string;
+  name: string;
+  /** Null for platform-level accounts (the Super Admin), which get platform branding. */
+  orgName: string | null;
+  verifyUrl: string;
+}
+
 interface PasswordResetOtpParams {
   to: string;
   name: string;
@@ -262,6 +270,43 @@ export class MailService {
         : `Reminder: verify your ${params.orgName} CRM account`,
       html,
       fromPlatform ? undefined : this.orgFromName(params.orgName),
+    );
+  }
+
+  /** Sent to the new address after an account's login email is changed. */
+  async sendEmailChangeVerification(params: EmailChangeVerificationParams): Promise<void> {
+    const orgName = params.orgName?.trim() || null;
+
+    const bodyHtml = [
+      greeting(params.name),
+      paragraph(
+        orgName
+          ? `The login email for your <strong>${esc(orgName)}</strong> CRM account was changed to <strong>${esc(params.to)}</strong>.`
+          : `The login email for your CRM account was changed to <strong>${esc(params.to)}</strong>.`,
+      ),
+      paragraph('Please confirm this is your email address. You will need to verify it before you can sign in again.'),
+      button('Verify my new email', params.verifyUrl),
+      note("This link is valid for 24 hours. If you didn't expect this change, contact your administrator."),
+      fallbackLink(params.verifyUrl),
+    ].join('');
+
+    const html = orgName
+      ? organizationShell(orgName, {
+          preheader: 'Confirm your new CRM login email.',
+          heading: 'Verify your new email address',
+          bodyHtml,
+        })
+      : platformShell({
+          preheader: 'Confirm your new CRM login email.',
+          heading: 'Verify your new email address',
+          bodyHtml,
+        });
+
+    await this.send(
+      params.to,
+      orgName ? `${orgName} — verify your new email address` : 'Verify your new email address',
+      html,
+      orgName ? this.orgFromName(orgName) : undefined,
     );
   }
 

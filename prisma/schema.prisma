@@ -24,6 +24,31 @@ enum PlotSizeUnit {
   HECTARE
 }
 
+enum PropertyType {
+  PLOT
+  DUPLEX
+  VILLA
+  FLAT
+  COMMERCIAL
+}
+
+enum EmChargesStatus {
+  AMOUNT
+  NA
+  OTHERS
+}
+
+enum PlotSizeMode {
+  LIST
+  RANGE
+}
+
+enum PaymentTerms {
+  FULL_WHITE
+  STANDARD
+  OTHER
+}
+
 enum LeadSource {
   MANUAL
   NINETYNINE_ACRES
@@ -662,7 +687,50 @@ model Project {
 
   name         String
   description  String?
+  // Zone is required for new projects (enforced in the DTO); nullable only
+  // because projects created before the rate-list fields have no zone.
+  zone         String?
   location     String?
+  landmark     String?
+  propertyType PropertyType @default(PLOT) @map("property_type")
+
+  // Rate-list columns keep the snake_case names agents' sheets are mapped by.
+  // Rates are ₹ per sq.ft; a single rate is stored as min = max.
+  basicRateMin Decimal? @map("basic_rate_min") @db.Decimal(12, 2)
+  basicRateMax Decimal? @map("basic_rate_max") @db.Decimal(12, 2)
+
+  emChargesStatus EmChargesStatus? @map("em_charges_status")
+  emCharges       Decimal?         @map("em_charges") @db.Decimal(12, 2)
+  emChargesNote   String?          @map("em_charges_note")
+
+  plcMinPercent Decimal? @map("plc_min_percent") @db.Decimal(5, 2)
+  plcMaxPercent Decimal? @map("plc_max_percent") @db.Decimal(5, 2)
+  plcNa         Boolean  @default(false) @map("plc_na")
+
+  guidelineRate       Decimal? @map("guideline_rate") @db.Decimal(12, 2)
+  guidelineRateApprox Boolean  @default(false) @map("guideline_rate_approx")
+  guidelineRateNa     Boolean  @default(false) @map("guideline_rate_na")
+
+  // LIST uses the plotSizes rows; RANGE uses plotAreaMin/Max (sq.ft).
+  plotSizeMode PlotSizeMode      @default(LIST) @map("plot_size_mode")
+  plotAreaMin  Float?            @map("plot_area_min_sqft")
+  plotAreaMax  Float?            @map("plot_area_max_sqft")
+  plotSizes    ProjectPlotSize[]
+
+  // Whole rupees. Recomputed from basic rate × plot area unless budgetIsManual.
+  budgetMin      Decimal? @map("budget_min") @db.Decimal(14, 0)
+  budgetMax      Decimal? @map("budget_max") @db.Decimal(14, 0)
+  budgetIsManual Boolean  @default(false) @map("budget_is_manual")
+
+  paymentTerms PaymentTerms? @map("payment_terms")
+  remarks      String?
+
+  sourceAgentName String?   @map("source_agent_name")
+  rateListDate    DateTime? @map("rate_list_date") @db.Date
+
+  // Legacy pricing columns, superseded by budget_* and project_plot_sizes
+  // (their data was copied over in 20260926000000_project_rate_list_fields).
+  // Kept so no existing data is dropped; no longer written by the API.
   price        Decimal?      @db.Decimal(14, 2)
   plotSize     Float?
   plotSizeUnit PlotSizeUnit? @default(SQFT)
@@ -684,6 +752,22 @@ model Project {
   @@index([organizationId])
   @@index([organizationId, isActive])
   @@map("projects")
+}
+
+model ProjectPlotSize {
+  id        String  @id @default(uuid())
+  projectId String  @map("project_id")
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  areaSqft Float  @map("area_sqft")
+  widthFt  Float? @map("width_ft")
+  lengthFt Float? @map("length_ft")
+
+  // Preserves the order the sizes were entered in, which follows the agent's list.
+  sortOrder Int @default(0) @map("sort_order")
+
+  @@index([projectId])
+  @@map("project_plot_sizes")
 }
 
 model ProjectManager {

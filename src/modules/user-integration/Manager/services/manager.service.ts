@@ -13,6 +13,8 @@ import { AuthenticatedUser } from '../../../../common/decorators/current-user.de
 import { MailService } from '../../../mail/mail.service';
 import { VerificationService } from '../../../verification/verification.service';
 import { LeadsService } from '../../../lead-ingestion/services/leads.service';
+import { UserDeletionService } from '../../../../common/services/user-deletion.service';
+import { DeleteUserDto } from '../../SuperAdmin/dto/delete-user.dto';
 import { CreateTeamMemberDto } from '../dto/create-team-member.dto';
 import { UpdateTeamMemberDto } from '../dto/update-team-member.dto';
 import { TeamMemberQueryDto } from '../dto/team-member-query.dto';
@@ -34,6 +36,7 @@ export class ManagerService {
     private readonly configService: ConfigService,
     private readonly mailService: MailService,
     private readonly verificationService: VerificationService,
+    private readonly userDeletionService: UserDeletionService,
   ) {}
 
   private buildVerifyUrl(token: string): string {
@@ -216,6 +219,20 @@ export class ManagerService {
     // of truth for lead-assignment side effects (status transition +
     // activity log entry), rather than duplicating that logic here.
     return this.leadsService.assign(actor, leadId, teamMemberId);
+  }
+
+  /** What deleting this team member would hand over, and which teammates can take it. */
+  async getTeamMemberDeletionImpact(actor: AuthenticatedUser, id: string) {
+    await this.assertOwnsTeamMember(actor, id);
+    const member = await this.userDeletionService.getDeletableUser(actor, id);
+    return this.userDeletionService.getImpact(actor, member);
+  }
+
+  async deleteTeamMember(actor: AuthenticatedUser, id: string, dto: DeleteUserDto) {
+    await this.assertOwnsTeamMember(actor, id);
+    const member = await this.userDeletionService.getDeletableUser(actor, id);
+    await this.userDeletionService.deleteUser(actor, member, dto);
+    return { message: 'Team member deleted successfully', id };
   }
 
   private async assertOwnsTeamMember(actor: AuthenticatedUser, teamMemberId: string): Promise<User> {

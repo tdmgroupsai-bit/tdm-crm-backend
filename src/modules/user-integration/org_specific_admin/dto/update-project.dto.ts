@@ -1,56 +1,31 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { LeadSource, PlotSizeUnit } from '@prisma/client';
-import {
-  IsArray,
-  IsBoolean,
-  IsEnum,
-  IsNumber,
-  IsOptional,
-  IsString,
-  Min,
-} from 'class-validator';
+import { Transform } from 'class-transformer';
+import { IsNotEmpty, IsString, ValidateIf } from 'class-validator';
+import { ProjectFieldsDto, trim } from './project-fields.dto';
 
-export class UpdateProjectDto {
+// Required fields may be left out of an update, but not cleared: `null`
+// still goes through validation (unlike @IsOptional) and is rejected.
+const ifPresent = ValidateIf((_dto: unknown, value: unknown) => value !== undefined);
+
+export class UpdateProjectDto extends ProjectFieldsDto {
   @ApiProperty({ required: false, example: 'Sunrise Meadows Phase 2' })
-  @IsOptional()
+  @ifPresent
+  @Transform(trim)
   @IsString()
+  @IsNotEmpty()
   name?: string;
 
-  @ApiProperty({ required: false, example: '3BHK residential plots near the ring road' })
-  @IsOptional()
+  @ApiProperty({ required: false, example: 'Super Corridor' })
+  @ifPresent
+  @Transform(trim)
   @IsString()
-  description?: string;
+  @IsNotEmpty()
+  zone?: string;
 
   @ApiProperty({ required: false, example: 'Bicholi Mardana, Indore' })
-  @IsOptional()
+  @ifPresent
+  @Transform(trim)
   @IsString()
+  @IsNotEmpty()
   location?: string;
-
-  @ApiProperty({ required: false, example: 4500000 })
-  @IsOptional()
-  @IsNumber()
-  @Min(0)
-  price?: number;
-
-  @ApiProperty({ required: false, example: 1200 })
-  @IsOptional()
-  @IsNumber()
-  @Min(0)
-  plotSize?: number;
-
-  @ApiProperty({ enum: PlotSizeUnit, required: false })
-  @IsOptional()
-  @IsEnum(PlotSizeUnit)
-  plotSizeUnit?: PlotSizeUnit;
-
-  @ApiProperty({ enum: LeadSource, isArray: true, required: false })
-  @IsOptional()
-  @IsArray()
-  @IsEnum(LeadSource, { each: true })
-  activePlatforms?: LeadSource[];
-
-  @ApiProperty({ required: false })
-  @IsOptional()
-  @IsBoolean()
-  isActive?: boolean;
 }

@@ -1,15 +1,37 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { UserRole } from '@prisma/client';
+import { PlotSizeMode, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
 import { CreateProjectDto } from '../dto/create-project.dto';
 import { UpdateProjectDto } from '../dto/update-project.dto';
+import { ProjectFieldsDto } from '../dto/project-fields.dto';
 import { AssignManagerDto } from '../dto/assign-manager.dto';
+import { ProjectPricingValues, resolvePricing } from '../utils/project-pricing.util';
+
+const PROJECT_INCLUDE = {
+  plotSizes: { orderBy: { sortOrder: 'asc' } },
+} satisfies Prisma.ProjectInclude;
+
+type ProjectWithPlotSizes = Prisma.ProjectGetPayload<{ include: typeof PROJECT_INCLUDE }>;
+
+function decimalToNumber(value: Prisma.Decimal | null | undefined): number | null {
+  return value == null ? null : value.toNumber();
+}
+
+/** undefined = field not sent, keep the current value; null = clear it. */
+function pick<T>(incoming: T | null | undefined, current: T | null | undefined): T | null {
+  return incoming !== undefined ? incoming : (current ?? null);
+}
+
+function toDate(value: string | null | undefined): Date | null | undefined {
+  return value == null ? value : new Date(value);
+}
 
 @Injectable()
 export class ProjectsService {
@@ -22,13 +44,75 @@ export class ProjectsService {
   }
 
   private async getOrgScopedProject(actor: AuthenticatedUser, id: string) {
-    const project = await this.prisma.project.findUnique({ where: { id } });
+    const project = await this.prisma.project.findUnique({ where: { id }, include: PROJECT_INCLUDE });
 
     if (!project || project.organizationId !== actor.organizationId) {
       throw new NotFoundException('Project not found');
     }
 
     return project;
+  }
+
+  /**
+   * Applies the request's rate-list fields over the project's current values,
+   * then normalizes, calculates the budget and validates the result as a whole
+   * — so a partial update can't leave e.g. min > max behind.
+   */
+  private resolvePricing(dto: ProjectFieldsDto, current?: ProjectWithPlotSizes) {
+    const sentBudget = dto.budgetMin != null || dto.budgetMax != null;
+    const merged: ProjectPricingValues = {
+      basicRateMin: pick(dto.basicRateMin, decimalToNumber(current?.basicRateMin)),
+      basicRateMax: pick(dto.basicRateMax, decimalToNumber(current?.basicRateMax)),
+      emChargesStatus: pick(dto.emChargesStatus, current?.emChargesStatus),
+      emCharges: pick(dto.emCharges, decimalToNumber(current?.emCharges)),
+      emChargesNote: pick(dto.emChargesNote === '' ? null : dto.emChargesNote, current?.emChargesNote),
+      plcMinPercent: pick(dto.plcMinPercent, decimalToNumber(current?.plcMinPercent)),
+      plcMaxPercent: pick(dto.plcMaxPercent, decimalToNumber(current?.plcMaxPercent)),
+      plcNa: dto.plcNa ?? current?.plcNa ?? false,
+      guidelineRate: pick(dto.guidelineRate, decimalToNumber(current?.guidelineRate)),
+      guidelineRateApprox: dto.guidelineRateApprox ?? current?.guidelineRateApprox ?? false,
+      guidelineRateNa: dto.guidelineRateNa ?? current?.guidelineRateNa ?? false,
+      plotSizeMode: dto.plotSizeMode ?? current?.plotSizeMode ?? PlotSizeMode.LIST,
+      plotSizes: (dto.plotSizes ?? current?.plotSizes ?? []).map((s) => ({
+        areaSqft: s.areaSqft,
+        widthFt: s.widthFt ?? null,
+        lengthFt: s.lengthFt ?? null,
+      })),
+      plotAreaMin: pick(dto.plotAreaMin, current?.plotAreaMin),
+      plotAreaMax: pick(dto.plotAreaMax, current?.plotAreaMax),
+      // Sending a budget without saying otherwise means "use this budget".
+      budgetIsManual: dto.budgetIsManual ?? (sentBudget || (current?.budgetIsManual ?? false)),
+      budgetMin: pick(dto.budgetMin, decimalToNumber(current?.budgetMin)),
+      budgetMax: pick(dto.budgetMax, decimalToNumber(current?.budgetMax)),
+    };
+
+    const touchesPlotSizes =
+      !current ||
+      [dto.plotSizeMode, dto.plotSizes, dto.plotAreaMin, dto.plotAreaMax].some((v) => v !== undefined);
+
+    const { values, errors } = resolvePricing(merged, { requirePlotSizes: touchesPlotSizes });
+    if (errors.length > 0) {
+      throw new BadRequestException(errors);
+    }
+
+    const { plotSizes, ...columns } = values;
+    const plotSizeRows = plotSizes.map((s, sortOrder) => ({ ...s, sortOrder }));
+    return { columns, plotSizeRows, touchesPlotSizes };
+  }
+
+  /** Non-pricing fields; undefined leaves a column unchanged on update. */
+  private basicFields(dto: ProjectFieldsDto) {
+    return {
+      landmark: dto.landmark,
+      propertyType: dto.propertyType,
+      paymentTerms: dto.paymentTerms,
+      remarks: dto.remarks,
+      sourceAgentName: dto.sourceAgentName,
+      rateListDate: toDate(dto.rateListDate),
+      description: dto.description,
+      activePlatforms: dto.activePlatforms,
+      isActive: dto.isActive,
+    };
   }
 
   async createProject(actor: AuthenticatedUser, dto: CreateProjectDto) {
@@ -43,18 +127,21 @@ export class ProjectsService {
       }
     }
 
+    const { columns, plotSizeRows } = this.resolvePricing(dto);
+
     return this.prisma.project.create({
       data: {
+        ...this.basicFields(dto),
+        ...columns,
         organizationId: actor.organizationId,
         name: dto.name,
-        description: dto.description,
+        zone: dto.zone,
         location: dto.location,
-        price: dto.price,
-        plotSize: dto.plotSize,
-        plotSizeUnit: dto.plotSizeUnit,
         activePlatforms: dto.activePlatforms ?? [],
         isActive: dto.isActive ?? true,
+        plotSizes: { create: plotSizeRows },
       },
+      include: PROJECT_INCLUDE,
     });
   }
 
@@ -63,6 +150,7 @@ export class ProjectsService {
 
     return this.prisma.project.findMany({
       where: { organizationId: actor.organizationId },
+      include: PROJECT_INCLUDE,
       orderBy: { createdAt: 'desc' },
     });
   }
@@ -74,7 +162,7 @@ export class ProjectsService {
 
   async updateProject(actor: AuthenticatedUser, id: string, dto: UpdateProjectDto) {
     this.assertAdmin(actor);
-    await this.getOrgScopedProject(actor, id);
+    const current = await this.getOrgScopedProject(actor, id);
 
     if (dto.name) {
       const existing = await this.prisma.project.findFirst({
@@ -85,18 +173,21 @@ export class ProjectsService {
       }
     }
 
+    const { columns, plotSizeRows, touchesPlotSizes } = this.resolvePricing(dto, current);
+
     return this.prisma.project.update({
       where: { id },
       data: {
+        ...this.basicFields(dto),
+        ...columns,
         name: dto.name,
-        description: dto.description,
+        zone: dto.zone,
         location: dto.location,
-        price: dto.price,
-        plotSize: dto.plotSize,
-        plotSizeUnit: dto.plotSizeUnit,
-        activePlatforms: dto.activePlatforms,
-        isActive: dto.isActive,
+        // The request's plot sizes replace the old ones wholesale (one nested
+        // write, so it's atomic with the rest of the update).
+        plotSizes: touchesPlotSizes ? { deleteMany: {}, create: plotSizeRows } : undefined,
       },
+      include: PROJECT_INCLUDE,
     });
   }
 

@@ -15,10 +15,13 @@ function hash(value: string): string {
 export class VerificationService {
   constructor(private readonly prisma: PrismaService) {}
 
-  /** Invalidates any outstanding (unconsumed) tokens of this type for the user, then issues a fresh 24h token. */
+  /**
+   * Invalidates every outstanding (unconsumed) token for the user, of any type, then issues a fresh 24h token.
+   * Revoking across types matters after an email change: a link sent to the old address must stop working.
+   */
   async issueToken(userId: string, type: VerificationTokenType, organizationId?: string): Promise<string> {
     await this.prisma.verificationToken.updateMany({
-      where: { userId, type, consumedAt: null },
+      where: { userId, consumedAt: null },
       data: { consumedAt: new Date() },
     });
 

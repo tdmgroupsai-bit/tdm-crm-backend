@@ -1,4 +1,5 @@
 import { ApiProperty } from '@nestjs/swagger';
+import { Transform } from 'class-transformer';
 import { IsEmail, IsNotEmpty, IsOptional, IsString, Matches, MinLength } from 'class-validator';
 
 export class UpdateProfileDto {
@@ -32,7 +33,9 @@ export class UpdateEmployeeCodeDto {
 }
 
 export class ChangeEmailDto {
+  // Lower-cased because login looks accounts up by email.toLowerCase().
   @ApiProperty({ example: 'new-email@example.com' })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toLowerCase() : value))
   @IsEmail()
   newEmail!: string;
 

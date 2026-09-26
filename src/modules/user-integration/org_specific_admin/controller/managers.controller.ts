@@ -74,7 +74,7 @@ export class ManagersController {
   }
 
   @Delete(':id')
-  @ApiOperation({ summary: 'Soft-delete a Manager account' })
+  @ApiOperation({ summary: 'Delete a Manager — their team and open work must be handed over (see GET /users/:id/deletion-impact)' })
   remove(
     @CurrentUser() actor: AuthenticatedUser,
     @Param('id') id: string,
