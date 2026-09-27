@@ -1,0 +1,514 @@
+import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { extname } from 'path';
+import { Readable } from 'stream';
+import { Workbook, Worksheet } from 'exceljs';
+import { LeadActivityType, LeadImportStatus, LeadIntakeChannel, LeadSource, LeadStatus, Prisma } from '@prisma/client';
+import { PrismaService } from '../../../prisma/prisma.service';
+import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import { uploadedFileName } from '../../../common/utils/upload.util';
+import { LeadAllocationService } from './lead-allocation.service';
+import { formatLeadNumber, formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
+import { BulkAllocationRow, LeadNotificationsService } from './lead-notifications.service';
+import {
+  CellInput,
+  cellInput,
+  cellText,
+  DEFAULT_IMPORT_SOURCE,
+  HEADER_SEARCH_ROWS,
+  HeaderMapping,
+  IMPORT_COLUMNS,
+  ImportField,
+  mapHeaderRow,
+  MAX_IMPORT_FILE_BYTES,
+  MAX_IMPORT_ROWS,
+  parseAmount,
+  parseBookingStatus,
+  parseBudget,
+  parseDate,
+  parseEmail,
+  parsePhone,
+  parsePlotSize,
+  parseProbability,
+  parsePurpose,
+  parseSource,
+  parseTemperature,
+  parseVisitStatus,
+  toRawValue,
+} from '../utils/lead-import.util';
+
+/** One row's outcome worth telling the uploader about. */
+export interface ImportIssue {
+  row: number;
+  /** error: not imported · duplicate: already in the CRM, skipped · warning: imported, but a value was left blank */
+  level: 'error' | 'duplicate' | 'warning';
+  message: string;
+}
+
+interface SheetRow {
+  /** The row number as Excel shows it. */
+  rowNumber: number;
+  values: Partial<Record<ImportField, CellInput>>;
+  /** Every filled cell by its header, kept as the lead's rawPayload. */
+  raw: Record<string, string | number | boolean | null>;
+}
+
+interface ParsedSheet {
+  rows: SheetRow[];
+  ignoredColumns: string[];
+}
+
+type LeadFields = Omit<Prisma.LeadUncheckedCreateInput, 'organizationId'>;
+
+// Per kind (skipped rows / warnings) — keeps the batch row a sensible size; its counts stay exact regardless.
+const MAX_STORED_ISSUES = 500;
+// How often the progress numbers are written back while importing.
+const PROGRESS_FLUSH_MS = 750;
+const MAX_TEXT_LENGTH = 2000;
+
+const BATCH_INCLUDE = {
+  uploadedBy: { select: { id: true, firstName: true, lastName: true } },
+} satisfies Prisma.LeadImportBatchInclude;
+
+/**
+ * Admin "upload leads from Excel": the file is read and checked up front
+ * (a bad file is rejected before anything is saved), then its rows are
+ * imported in the background — each one deduplicated by phone number,
+ * marked as provided by the Admin, and shared equally across the Managers'
+ * presales teams — while the Admin's screen polls the batch for progress.
+ */
+@Injectable()
+export class LeadImportService implements OnModuleInit {
+  private readonly logger = new Logger(LeadImportService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly allocationService: LeadAllocationService,
+    private readonly dedupService: LeadDedupService,
+    private readonly leadNotifications: LeadNotificationsService,
+  ) {}
+
+  /** Imports run inside this process, so one still "processing" at startup was cut off by a restart. */
+  async onModuleInit(): Promise<void> {
+    const { count } = await this.prisma.leadImportBatch.updateMany({
+      where: { status: LeadImportStatus.PROCESSING },
+      data: {
+        status: LeadImportStatus.FAILED,
+        completedAt: new Date(),
+        error:
+          'The server restarted before this upload finished. Upload the file again — leads that were already imported will be skipped as duplicates.',
+      },
+    });
+    if (count > 0) {
+      this.logger.warn(`Marked ${count} interrupted lead upload(s) as failed`);
+    }
+  }
+
+  async startImport(actor: AuthenticatedUser, file: Express.Multer.File | undefined) {
+    if (!file) {
+      throw new BadRequestException('Choose an Excel (.xlsx) or CSV file to upload');
+    }
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      throw new BadRequestException('This file is larger than 10 MB — split it into smaller files');
+    }
+
+    const fileName = uploadedFileName(file);
+    const ext = extname(fileName).toLowerCase();
+    if (ext === '.xls') {
+      throw new BadRequestException('Old-style .xls files can’t be read — open it in Excel, save it as .xlsx, then upload that');
+    }
+    if (ext !== '.xlsx' && ext !== '.csv') {
+      throw new BadRequestException('Upload an Excel (.xlsx) or CSV file');
+    }
+
+    const sheet = await this.parseFile(file.buffer, ext);
+    const uploader = await this.prisma.user.findUniqueOrThrow({
+      where: { id: actor.userId },
+      select: { firstName: true, lastName: true },
+    });
+
+    const batch = await this.prisma.leadImportBatch.create({
+      data: {
+        organizationId: actor.organizationId,
+        uploadedById: actor.userId,
+        fileName,
+        totalRows: sheet.rows.length,
+        ignoredColumns: sheet.ignoredColumns,
+      },
+      include: BATCH_INCLUDE,
+    });
+
+    // Deliberately not awaited: the response returns right away and the
+    // uploader's screen polls getBatch() for progress. processBatch never
+    // rejects — any failure is recorded on the batch.
+    void this.processBatch(batch.id, actor, `${uploader.firstName} ${uploader.lastName}`, fileName, sheet);
+
+    return batch;
+  }
+
+  async getBatch(actor: AuthenticatedUser, id: string) {
+    const batch = await this.prisma.leadImportBatch.findFirst({
+      where: { id, organizationId: actor.organizationId },
+      include: BATCH_INCLUDE,
+    });
+    if (!batch) {
+      throw new NotFoundException('Upload not found');
+    }
+    return batch;
+  }
+
+  /** Blank upload sheet with the expected columns, plus an instructions sheet. */
+  async buildTemplate(): Promise<Buffer> {
+    const workbook = new Workbook();
+
+    // Only headers on the upload sheet — an example row left in by mistake
+    // would be imported as a real lead. Examples live on the instructions sheet.
+    const leads = workbook.addWorksheet('Leads', { views: [{ state: 'frozen', ySplit: 1 }] });
+    leads.columns = IMPORT_COLUMNS.map((c) => ({ header: c.header, key: c.field, width: Math.max(14, c.header.length + 4) }));
+    leads.getRow(1).font = { bold: true };
+    IMPORT_COLUMNS.forEach((c, i) => {
+      if (c.required) {
+        leads.getRow(1).getCell(i + 1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFDE68A' } };
+      }
+    });
+    // Text, so Excel keeps a leading + or 0 on mobile numbers.
+    leads.getColumn('phone').numFmt = '@';
+
+    const help = workbook.addWorksheet('Instructions');
+    help.columns = [
+      { header: 'Column', key: 'header', width: 24 },
+      { header: 'Required', key: 'required', width: 10 },
+      { header: 'What to enter', key: 'hint', width: 70 },
+      { header: 'Example', key: 'example', width: 26 },
+    ];
+    help.getRow(1).font = { bold: true };
+    for (const c of IMPORT_COLUMNS) {
+      help.addRow({ header: c.header, required: c.required ? 'Yes' : '', hint: c.hint, example: c.example });
+    }
+    help.addRow({});
+    for (const note of [
+      'Enter one lead per row on the Leads sheet, starting right under the header row.',
+      'A lead whose mobile number is already in the CRM is skipped, not duplicated.',
+      'Uploaded leads are shared equally across the managers’ presales teams, and marked as provided by you.',
+      `Up to ${MAX_IMPORT_ROWS.toLocaleString('en-IN')} leads and 10 MB per file. Columns not listed above are ignored.`,
+    ]) {
+      help.addRow({ header: 'Note', hint: note });
+    }
+
+    return Buffer.from(await workbook.xlsx.writeBuffer());
+  }
+
+  // --- Reading the file -----------------------------------------------------
+
+  private async parseFile(buffer: Buffer, ext: string): Promise<ParsedSheet> {
+    const workbook = new Workbook();
+    let worksheets: Worksheet[];
+    try {
+      if (ext === '.csv') {
+        // Identity map: keep every cell as typed instead of letting the
+        // reader guess numbers and dates (it would strip a phone's leading +).
+        worksheets = [await workbook.csv.read(Readable.from(buffer), { map: (value: unknown) => value })];
+      } else {
+        // exceljs types its input as its own ArrayBuffer-shaped Buffer; a Node Buffer is what it reads at runtime.
+        await workbook.xlsx.load(buffer as unknown as ArrayBuffer);
+        worksheets = workbook.worksheets;
+      }
+    } catch (error) {
+      this.logger.warn(`Could not read uploaded lead sheet: ${error}`);
+      throw new BadRequestException('This file couldn’t be read as a spreadsheet. Check that it opens in Excel, then upload it again.');
+    }
+
+    for (const worksheet of worksheets) {
+      const lastCandidate = Math.min(worksheet.rowCount, HEADER_SEARCH_ROWS);
+      for (let r = 1; r <= lastCandidate; r++) {
+        const mapping = mapHeaderRow(this.rowTexts(worksheet, r));
+        if (mapping) return this.readRows(worksheet, r, mapping);
+      }
+    }
+
+    throw new BadRequestException(
+      'Couldn’t find the column headers. The sheet needs a header row with at least "Customer Name" and "Mobile No." — download the template to see every column.',
+    );
+  }
+
+  private rowTexts(worksheet: Worksheet, rowNumber: number): Map<number, string> {
+    const cells = new Map<number, string>();
+    worksheet.getRow(rowNumber).eachCell((cell, col) => cells.set(col, cellText(cellInput(cell.value))));
+    return cells;
+  }
+
+  private readRows(worksheet: Worksheet, headerRow: number, mapping: HeaderMapping): ParsedSheet {
+    const rows: SheetRow[] = [];
+
+    for (let r = headerRow + 1; r <= worksheet.rowCount; r++) {
+      const values: SheetRow['values'] = {};
+      const raw: SheetRow['raw'] = {};
+      let hasLeadData = false;
+
+      worksheet.getRow(r).eachCell((cell, col) => {
+        const value = cellInput(cell.value);
+        if (value === null) return;
+        const header = mapping.headers.get(col);
+        if (header) raw[header] = toRawValue(value);
+        const field = mapping.fields.get(col);
+        if (field) {
+          values[field] = value;
+          hasLeadData = true;
+        }
+      });
+
+      if (!hasLeadData) continue; // blank line
+      rows.push({ rowNumber: r, values, raw });
+      if (rows.length > MAX_IMPORT_ROWS) {
+        throw new BadRequestException(
+          `This file has more than ${MAX_IMPORT_ROWS.toLocaleString('en-IN')} leads — split it into smaller files and upload them one at a time.`,
+        );
+      }
+    }
+
+    if (rows.length === 0) {
+      throw new BadRequestException('No leads found under the header row.');
+    }
+    return { rows, ignoredColumns: mapping.ignored };
+  }
+
+  // --- Importing the rows ---------------------------------------------------
+
+  private async processBatch(
+    batchId: string,
+    actor: AuthenticatedUser,
+    uploaderName: string,
+    fileName: string,
+    sheet: ParsedSheet,
+  ): Promise<void> {
+    const { organizationId } = actor;
+    const counts = { processedRows: 0, createdCount: 0, duplicateCount: 0, failedCount: 0 };
+    // Rows that weren't imported are kept apart from mere warnings, so a
+    // sheet full of warnings can't crowd them out of the stored list.
+    const skipped: ImportIssue[] = [];
+    const warned: ImportIssue[] = [];
+    const addIssue = (issue: ImportIssue) => {
+      const list = issue.level === 'warning' ? warned : skipped;
+      if (list.length < MAX_STORED_ISSUES) list.push(issue);
+    };
+    const allocation = new Map<string, BulkAllocationRow>();
+    let failure: string | null = null;
+
+    try {
+      const splitter = await this.allocationService.createTeamSplitter(organizationId);
+      const projects = await this.prisma.project.findMany({ where: { organizationId }, select: { id: true, name: true } });
+      const projectIdByName = new Map(projects.map((p) => [p.name.trim().toLowerCase(), p.id]));
+      const rowByPhone = new Map<string, number>();
+      let lastFlush = Date.now();
+
+      for (const row of sheet.rows) {
+        try {
+          const { fields, warnings, error } = this.toLeadFields(row, projectIdByName);
+          if (error || !fields) {
+            counts.failedCount++;
+            addIssue({ row: row.rowNumber, level: 'error', message: error ?? 'Could not be read' });
+            continue;
+          }
+
+          const phoneKey = normalizePhone(fields.phone);
+          const earlierRow = phoneKey ? rowByPhone.get(phoneKey) : undefined;
+          if (earlierRow) {
+            counts.duplicateCount++;
+            addIssue({ row: row.rowNumber, level: 'duplicate', message: `Same mobile number as row ${earlierRow} — skipped` });
+            continue;
+          }
+          if (phoneKey) rowByPhone.set(phoneKey, row.rowNumber);
+
+          const existing = await this.dedupService.findExistingByPhone(organizationId, fields.phone);
+          if (existing) {
+            counts.duplicateCount++;
+            addIssue({
+              row: row.rowNumber,
+              level: 'duplicate',
+              message: `Already in the CRM as ${formatLeadNumber(existing.leadNumber)} (${existing.fullName}) — skipped`,
+            });
+            continue;
+          }
+
+          warnings.forEach(addIssue);
+          const assignee = splitter.next();
+          const team = assignee?.team.managerName ? ` (${assignee.team.managerName}’s team)` : '';
+
+          await this.prisma.lead.create({
+            data: {
+              ...fields,
+              organizationId,
+              phoneNormalized: phoneKey,
+              receivedAt: fields.receivedAt ?? new Date(),
+              rawPayload: row.raw,
+              status: assignee ? LeadStatus.ASSIGNED : LeadStatus.NEW,
+              assignedToId: assignee?.userId ?? null,
+              assignedAt: assignee ? new Date() : null,
+              intakeChannel: LeadIntakeChannel.BULK_UPLOAD,
+              importBatchId: batchId,
+              activityLogs: {
+                create: {
+                  type: LeadActivityType.CREATED,
+                  description: `Lead provided by Admin ${uploaderName} via Excel upload (${fileName}, row ${row.rowNumber})${
+                    assignee ? ` and assigned to ${assignee.name}${team}` : ' — no presales team member was available, so it was left unassigned'
+                  }`,
+                  performedById: actor.userId,
+                  metadata: {
+                    importBatchId: batchId,
+                    row: row.rowNumber,
+                    assignedToId: assignee?.userId ?? null,
+                    source: fields.source,
+                    intakeChannel: LeadIntakeChannel.BULK_UPLOAD,
+                  },
+                },
+              },
+            },
+          });
+          counts.createdCount++;
+
+          if (assignee) {
+            const tally = allocation.get(assignee.userId) ?? {
+              userId: assignee.userId,
+              name: assignee.name,
+              managerId: assignee.team.managerId,
+              managerName: assignee.team.managerName,
+              count: 0,
+            };
+            tally.count++;
+            allocation.set(assignee.userId, tally);
+          }
+        } catch (error) {
+          counts.failedCount++;
+          addIssue({ row: row.rowNumber, level: 'error', message: 'Could not be saved — upload this row again' });
+          this.logger.error(`Lead import ${batchId}: row ${row.rowNumber} failed: ${error}`);
+        } finally {
+          counts.processedRows++;
+          if (Date.now() - lastFlush >= PROGRESS_FLUSH_MS) {
+            await this.prisma.leadImportBatch.update({ where: { id: batchId }, data: counts });
+            lastFlush = Date.now();
+          }
+        }
+      }
+    } catch (error) {
+      this.logger.error(`Lead import ${batchId} stopped part-way: ${error}`);
+      failure =
+        'Something went wrong part-way through this upload. Upload the file again — leads that were already imported will be skipped as duplicates.';
+    }
+
+    const allocationRows = [...allocation.values()].sort(
+      (a, b) => (a.managerName ?? '').localeCompare(b.managerName ?? '') || a.name.localeCompare(b.name),
+    );
+
+    try {
+      await this.prisma.leadImportBatch.update({
+        where: { id: batchId },
+        data: {
+          ...counts,
+          status: failure ? LeadImportStatus.FAILED : LeadImportStatus.COMPLETED,
+          error: failure,
+          completedAt: new Date(),
+          issues: [...skipped, ...warned] as unknown as Prisma.InputJsonArray,
+          allocation: allocationRows as unknown as Prisma.InputJsonArray,
+        },
+      });
+    } catch (error) {
+      this.logger.error(`Lead import ${batchId}: could not record the result: ${error}`);
+    }
+
+    await this.leadNotifications.notifyBulkUpload({
+      organizationId,
+      uploader: { id: actor.userId, name: uploaderName },
+      fileName,
+      createdCount: counts.createdCount,
+      allocation: allocationRows,
+    });
+
+    this.logger.log(
+      `Lead import ${batchId} (${fileName}) by ${actor.email}: ${counts.createdCount} created, ` +
+        `${counts.duplicateCount} duplicate(s), ${counts.failedCount} failed of ${sheet.rows.length}`,
+    );
+  }
+
+  /**
+   * One row's lead fields. A missing/invalid name or mobile number rejects
+   * the row; any other value that can't be used is left blank with a warning.
+   */
+  private toLeadFields(
+    row: SheetRow,
+    projectIdByName: Map<string, string>,
+  ): { fields?: LeadFields; warnings: ImportIssue[]; error?: string } {
+    const v = row.values;
+    const warnings: ImportIssue[] = [];
+    const warn = (message: string) => warnings.push({ row: row.rowNumber, level: 'warning', message });
+
+    const text = (field: ImportField): string | undefined => cellText(v[field] ?? null).slice(0, MAX_TEXT_LENGTH) || undefined;
+
+    function optional<T>(field: ImportField, label: string, parse: (value: CellInput) => T | undefined): T | undefined {
+      const raw = v[field];
+      if (raw == null || cellText(raw) === '') return undefined;
+      const parsed = parse(raw);
+      if (parsed === undefined) warn(`${label} "${cellText(raw)}" wasn’t recognised — left blank`);
+      return parsed;
+    }
+
+    const fullName = text('fullName')?.slice(0, 200);
+    if (!fullName) return { warnings, error: 'Customer Name is empty — skipped' };
+
+    const phone = parsePhone(v.phone ?? null);
+    if (!phone) {
+      return {
+        warnings,
+        error: v.phone != null ? `Mobile No. "${cellText(v.phone)}" isn’t a valid number — skipped` : 'Mobile No. is empty — skipped',
+      };
+    }
+
+    let source: LeadSource = DEFAULT_IMPORT_SOURCE;
+    if (text('source')) {
+      const parsed = parseSource(v.source ?? null);
+      if (parsed) source = parsed;
+      else warn(`Lead Source "${text('source')}" wasn’t recognised — saved as ${formatSourceLabel(DEFAULT_IMPORT_SOURCE)}`);
+    }
+
+    const projectName = text('project');
+    const projectId = projectName ? projectIdByName.get(projectName.toLowerCase()) : undefined;
+    if (projectName && !projectId) {
+      warn(`Project "${projectName}" isn’t one of your projects — kept as the lead’s property interest`);
+    }
+
+    const budget = optional('budget', 'Budget', parseBudget);
+    let budgetMin = budget?.min ?? optional('budgetMin', 'Budget Min', parseAmount);
+    let budgetMax = budget?.max ?? optional('budgetMax', 'Budget Max', parseAmount);
+    if (budgetMin != null && budgetMax != null && budgetMin > budgetMax) {
+      [budgetMin, budgetMax] = [budgetMax, budgetMin];
+    }
+
+    return {
+      warnings,
+      fields: {
+        fullName,
+        phone,
+        source,
+        email: optional('email', 'Email', parseEmail),
+        receivedAt: optional('leadDate', 'Lead Date', parseDate),
+        city: text('city'),
+        projectId,
+        propertyInterest: text('propertyInterest') ?? (projectId ? undefined : projectName),
+        unitType: text('unitType'),
+        budgetMin,
+        budgetMax,
+        plotSizeSqFt: optional('plotSizeSqFt', 'Plot Size', parsePlotSize),
+        purpose: optional('purpose', 'Purpose', parsePurpose),
+        leadTemperature: optional('leadTemperature', 'Lead Temperature', parseTemperature),
+        lastContactedAt: optional('lastContactedAt', 'Last Contact Date', parseDate),
+        nextFollowUpAt: optional('nextFollowUpAt', 'Next Follow-up Date', parseDate),
+        siteVisitDate: optional('siteVisitDate', 'Site Visit Date', parseDate),
+        visitStatus: optional('visitStatus', 'Visit Status', parseVisitStatus),
+        mainObjection: text('mainObjection'),
+        bookingProbability: optional('bookingProbability', 'Booking Probability', parseProbability),
+        bookingStatus: optional('bookingStatus', 'Booking Status', parseBookingStatus),
+        bookingValue: optional('bookingValue', 'Booking Value', parseAmount),
+        lostNurtureReason: text('lostNurtureReason'),
+        remarks: text('remarks'),
+      },
+    };
+  }
+}

@@ -130,17 +130,23 @@ Full design notes: [`docs/user-integration.md`](docs/user-integration.md).
 ## Modules & features
 
 ### 1. User Integration — auth, organizations, users, managers, projects
-Login/refresh/logout, super-admin tenant management (`Organization` CRUD, suspend/reactivate), user CRUD scoped by the creation matrix, manager self-service team management, and admin management of Managers and Projects. See [`docs/user-integration.md`](docs/user-integration.md).
+Login/refresh/logout, super-admin tenant management (`Organization` CRUD, suspend/reactivate), user CRUD scoped by the creation matrix, manager self-service team management, and admin management of Managers and Projects. Every role in an organization can view projects; only Admins change them. A project can carry one **brochure** (PDF/JPG/PNG/WEBP, up to 25 MB, type checked from the file's bytes), stored on disk under `UPLOADS_DIR` and served without login from an unguessable link (`GET /public/brochures/:token`) so staff can send it to customers on WhatsApp. See [`docs/user-integration.md`](docs/user-integration.md).
 
 ### 2. Lead Ingestion — capture and lifecycle
-- Manual entry (`POST /leads/manual`) and portal ingestion (`POST /leads/portal-ingest`, `POST /webhooks/leads/:token`).
+- Manual entry (`POST /leads/manual`), portal ingestion (`POST /leads/portal-ingest`, `POST /webhooks/leads/:token`), and Admin **Excel/CSV upload** (`POST /leads/import`).
 - Dedupes inbound leads on `[source, sourceLeadId]`; always persists the raw payload even if it can't be structured.
 - Full lifecycle: assignment, status transitions, follow-ups, bulk "lost lead" reshuffling, team performance reporting.
-- **Lead allocation engine**: true round-robin with a persisted cursor (`LeadAllocationState`), safe under concurrent webhook traffic via a Postgres row lock inside a transaction. Supports two modes:
+- Every lead records how it came in (`Lead.intakeChannel`), which decides who handles it:
+  - `PLATFORM` (portal/ad webhooks) — a **hot lead**: marked `HOT` and allocated straight to a **Manager**, rotating across every active Manager. It can only be reassigned to a Manager, and if lost it moves to another Manager.
+  - `BULK_UPLOAD` (Admin Excel upload) — shared **equally across the Managers' presales teams** whatever their size, rotating within each team; the lead records which Admin provided it (`LeadImportBatch`).
+  - `MANUAL` / `WHATSAPP` — the presales allocation engine below.
+  - Leads from before this field existed have no channel and keep the presales rules.
+- **Lead allocation engine**: true round-robin with a persisted cursor (`LeadAllocationState`, one per pool: `PRESALES` or `MANAGER`), safe under concurrent webhook traffic via a Postgres row lock inside a transaction. Presales allocation supports two modes:
   - `ORG_WIDE` — rotates every active `PRESALES` user in the org.
   - `PROJECT_WISE` — rotates only the `PRESALES` users assigned to the lead's project (`ProjectPresales`); automatically falls back to the org-wide pool if the project has no one assigned, so leads are never silently left unassigned.
 
   Full algorithm write-up: [`LEAD_ALLOCATION_SUMMARY.txt`](LEAD_ALLOCATION_SUMMARY.txt).
+- **Excel upload**: the file (`.xlsx` or `.csv`, up to 10 MB / 5,000 rows) is checked straight away, then its rows import in the background while the Admin's screen polls `GET /leads/imports/:id` for progress. Columns match the Lead Sheet (only Customer Name and Mobile No. are required; `GET /leads/import/template` downloads a blank sheet). Numbers already in the CRM are skipped, an unusable optional value is left blank with a warning, and the per-row outcome is reported back. Imports run in-process, so one cut off by a restart is marked failed at startup.
 
 ### 3. Lead Allocation Admin
 Per-organization configuration surface for the allocation engine above: switch `ORG_WIDE`/`PROJECT_WISE`, toggle autopilot and lost-lead auto-reallocation, and manage which presales staff are tied to which project.
@@ -185,7 +191,9 @@ All endpoints are namespaced at the application root (no `/api` prefix). Full in
 | GET/PATCH | `/manager/team-members/:id` | |
 | POST | `/manager/team-members/:id/projects` | Assign a project to a direct report |
 | PATCH | `/manager/leads/:leadId/assign` | Manager reassigns a lead |
-| POST/GET/PATCH/DELETE | `/projects[/:id]` | Admin manages Projects |
+| POST/GET/PATCH/DELETE | `/projects[/:id]` | Admin manages Projects; `GET` open to every role in the org |
+| POST/DELETE | `/projects/:id/brochure` | Upload/replace or remove the brochure (Admin, multipart `file`) |
+| GET | `/public/brochures/:token` | **Public** — the brochure behind a shareable link (`?download=1` to download) |
 | POST/GET/DELETE | `/projects/:id/managers[/:managerId]` | Assign/remove managers on a project |
 
 </details>
@@ -196,9 +204,12 @@ All endpoints are namespaced at the application root (no `/api` prefix). Full in
 | Method | Path | Notes |
 |---|---|---|
 | POST | `/leads/manual` | Manual lead entry |
-| POST | `/leads/portal-ingest` | Legacy/secondary portal ingest |
-| POST | `/webhooks/leads/:token` | **Public** — real portal webhook intake |
-| PATCH | `/leads/:id/assign` | Manual assignment |
+| POST | `/leads/portal-ingest` | Legacy/secondary portal ingest (hot lead → Manager) |
+| POST | `/webhooks/leads/:token` | **Public** — real portal webhook intake (hot lead → Manager) |
+| POST | `/leads/import` | Admin Excel/CSV upload (multipart `file`); rows import in the background |
+| GET | `/leads/imports/:id` | Upload progress and per-row outcome |
+| GET | `/leads/import/template` | Blank upload sheet (`.xlsx`) |
+| PATCH | `/leads/:id/assign` | Manual assignment (hot leads: Managers only) |
 | PATCH | `/leads/:id/status` | Status transition |
 | PATCH | `/leads/:id/follow-up` | Schedule/update follow-up |
 | POST | `/leads/lost/shuffle` | Bulk reshuffle lost leads |

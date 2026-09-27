@@ -2,7 +2,15 @@ import { BadRequestException, Injectable, UnauthorizedException } from '@nestjs/
 import { timingSafeEqual } from 'crypto';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { LeadActivityType, LeadSource, LeadStatus, PlatformIntegration, Prisma } from '@prisma/client';
+import {
+  LeadActivityType,
+  LeadIntakeChannel,
+  LeadSource,
+  LeadStatus,
+  LeadTemperature,
+  PlatformIntegration,
+  Prisma,
+} from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { IncomingLeadWebhookDto } from '../dto/incoming-lead-webhook.dto';
 import { LeadAllocationService } from './lead-allocation.service';
@@ -182,13 +190,10 @@ export class LeadsWebhookService {
       projectId = project?.id;
     }
 
-    // Auto-allocate to a presales team member the moment the lead is
-    // saved: project-wise pool when the org uses PROJECT_WISE mode and the
-    // project resolved above, otherwise (or as a fallback) the org-wide pool.
-    const assignedToId = await this.allocationService.selectAssignee(
-      integration.organizationId,
-      projectId ?? null,
-    );
+    // A lead from a portal/ad platform is a hot lead: it goes straight to a
+    // Manager (round robin across all of them), who handles its follow-up
+    // themselves instead of passing it to presales.
+    const assignedToId = await this.allocationService.selectManagerAssignee(integration.organizationId);
 
     const lead = await this.prisma.lead.create({
       data: {
@@ -214,6 +219,8 @@ export class LeadsWebhookService {
         status: assignedToId ? LeadStatus.ASSIGNED : LeadStatus.NEW,
         assignedToId,
         assignedAt: assignedToId ? new Date() : null,
+        intakeChannel: LeadIntakeChannel.PLATFORM,
+        leadTemperature: LeadTemperature.HOT,
       },
     });
 
@@ -221,15 +228,23 @@ export class LeadsWebhookService {
       data: {
         leadId: lead.id,
         type: LeadActivityType.CREATED,
-        description: `Lead ingested via webhook from ${formatSourceLabel(source)}${
+        description: `Hot lead ingested via webhook from ${formatSourceLabel(source)}${
           source !== integration.platform ? ` (through the ${formatSourceLabel(integration.platform)} integration)` : ''
-        }${assignedToId ? ' and auto-assigned' : ''}`,
-        metadata: { assignedToId, source, integrationPlatform: integration.platform, projectId: projectId ?? null },
+        }${assignedToId ? ' and auto-assigned to a manager' : ''}`,
+        metadata: {
+          assignedToId,
+          source,
+          integrationPlatform: integration.platform,
+          projectId: projectId ?? null,
+          intakeChannel: LeadIntakeChannel.PLATFORM,
+        },
       },
     });
 
     await this.leadNotifications.notifyCaptured(lead, formatSourceLabel(source));
-    await this.leadNotifications.notifyAssigned(lead, { how: `auto-assigned from ${formatSourceLabel(source)}` });
+    await this.leadNotifications.notifyAssigned(lead, {
+      how: `a hot lead from ${formatSourceLabel(source)} — follow it up yourself`,
+    });
 
     return { status: 'created' as const, leadId: lead.id, assignedToId, source, ...warnings };
   }

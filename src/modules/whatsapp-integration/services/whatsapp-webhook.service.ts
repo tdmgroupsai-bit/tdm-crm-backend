@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import {
   LeadActivityType,
+  LeadIntakeChannel,
   LeadSource,
   LeadStatus,
   WhatsAppIntegration,
@@ -190,6 +191,7 @@ export class WhatsAppWebhookService {
         status: assignedToId ? LeadStatus.ASSIGNED : LeadStatus.NEW,
         assignedToId,
         assignedAt: assignedToId ? new Date() : null,
+        intakeChannel: LeadIntakeChannel.WHATSAPP,
       },
     });
 

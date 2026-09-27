@@ -5,14 +5,17 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { randomUUID } from 'crypto';
 import { PlotSizeMode, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
+import { uploadedFileName } from '../../../../common/utils/upload.util';
 import { CreateProjectDto } from '../dto/create-project.dto';
 import { UpdateProjectDto } from '../dto/update-project.dto';
 import { ProjectFieldsDto } from '../dto/project-fields.dto';
 import { AssignManagerDto } from '../dto/assign-manager.dto';
 import { ProjectPricingValues, resolvePricing } from '../utils/project-pricing.util';
+import { BrochureStorageService, MAX_BROCHURE_BYTES } from './brochure-storage.service';
 
 const PROJECT_INCLUDE = {
   plotSizes: { orderBy: { sortOrder: 'asc' } },
@@ -33,9 +36,21 @@ function toDate(value: string | null | undefined): Date | null | undefined {
   return value == null ? value : new Date(value);
 }
 
+const NO_BROCHURE = {
+  brochureStorageKey: null,
+  brochureToken: null,
+  brochureFileName: null,
+  brochureMimeType: null,
+  brochureSizeBytes: null,
+  brochureUploadedAt: null,
+} satisfies Prisma.ProjectUpdateInput;
+
 @Injectable()
 export class ProjectsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly brochureStorage: BrochureStorageService,
+  ) {}
 
   private assertAdmin(actor: AuthenticatedUser) {
     if (actor.role !== UserRole.ADMIN) {
@@ -145,9 +160,8 @@ export class ProjectsService {
     });
   }
 
+  /** Everyone in the organization can look projects up (to brief and share with customers); only Admins change them. */
   async findAll(actor: AuthenticatedUser) {
-    this.assertAdmin(actor);
-
     return this.prisma.project.findMany({
       where: { organizationId: actor.organizationId },
       include: PROJECT_INCLUDE,
@@ -156,7 +170,6 @@ export class ProjectsService {
   }
 
   async findOne(actor: AuthenticatedUser, id: string) {
-    this.assertAdmin(actor);
     return this.getOrgScopedProject(actor, id);
   }
 
@@ -193,12 +206,91 @@ export class ProjectsService {
 
   async deleteProject(actor: AuthenticatedUser, id: string) {
     this.assertAdmin(actor);
-    await this.getOrgScopedProject(actor, id);
+    const project = await this.getOrgScopedProject(actor, id);
 
     // Hard delete — ProjectManager rows cascade automatically (onDelete: Cascade in schema)
     await this.prisma.project.delete({ where: { id } });
+    if (project.brochureStorageKey) {
+      await this.brochureStorage.delete(project.brochureStorageKey);
+    }
 
     return { message: 'Project deleted successfully', id };
+  }
+
+  /**
+   * Adds or replaces the project's brochure. A replacement keeps the public
+   * token, so brochure links already sent to customers show the new file.
+   */
+  async uploadBrochure(actor: AuthenticatedUser, id: string, file: Express.Multer.File | undefined) {
+    this.assertAdmin(actor);
+    if (!file) {
+      throw new BadRequestException('Choose a brochure file to upload');
+    }
+    if (file.size > MAX_BROCHURE_BYTES) {
+      throw new BadRequestException('The brochure must be 25 MB or smaller');
+    }
+    const type = this.brochureStorage.detectType(file.buffer);
+    if (!type) {
+      throw new BadRequestException('The brochure must be a PDF, JPG, PNG or WEBP file');
+    }
+
+    const project = await this.getOrgScopedProject(actor, id);
+    const storageKey = await this.brochureStorage.save(file.buffer, type);
+
+    let updated: ProjectWithPlotSizes;
+    try {
+      updated = await this.prisma.project.update({
+        where: { id },
+        data: {
+          brochureStorageKey: storageKey,
+          brochureToken: project.brochureToken ?? randomUUID(),
+          brochureFileName: uploadedFileName(file),
+          brochureMimeType: type.mimeType,
+          brochureSizeBytes: file.size,
+          brochureUploadedAt: new Date(),
+        },
+        include: PROJECT_INCLUDE,
+      });
+    } catch (error) {
+      await this.brochureStorage.delete(storageKey);
+      throw error;
+    }
+
+    if (project.brochureStorageKey) {
+      await this.brochureStorage.delete(project.brochureStorageKey);
+    }
+    return updated;
+  }
+
+  /** Removes the brochure; links already sent to customers stop working. */
+  async removeBrochure(actor: AuthenticatedUser, id: string) {
+    this.assertAdmin(actor);
+    const project = await this.getOrgScopedProject(actor, id);
+    if (!project.brochureStorageKey) {
+      throw new NotFoundException('This project has no brochure');
+    }
+
+    const updated = await this.prisma.project.update({ where: { id }, data: NO_BROCHURE, include: PROJECT_INCLUDE });
+    await this.brochureStorage.delete(project.brochureStorageKey);
+    return updated;
+  }
+
+  /** The brochure behind a public link, for customers who received it — no login involved. */
+  async openPublicBrochure(token: string) {
+    const project = await this.prisma.project.findUnique({
+      where: { brochureToken: token },
+      select: { brochureStorageKey: true, brochureFileName: true, brochureMimeType: true },
+    });
+    const file = project?.brochureStorageKey ? await this.brochureStorage.open(project.brochureStorageKey) : null;
+    if (!project || !file) {
+      throw new NotFoundException('This brochure is no longer available');
+    }
+
+    return {
+      ...file,
+      mimeType: project.brochureMimeType ?? 'application/octet-stream',
+      fileName: project.brochureFileName ?? 'brochure',
+    };
   }
 
   async assignManager(actor: AuthenticatedUser, projectId: string, dto: AssignManagerDto) {

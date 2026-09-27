@@ -6,14 +6,24 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { Lead, LeadActivityType, LeadProgressStage, LeadSource, LeadStatus, UserRole } from '@prisma/client';
+import {
+  Lead,
+  LeadActivityType,
+  LeadIntakeChannel,
+  LeadProgressStage,
+  LeadSource,
+  LeadStatus,
+  LeadTemperature,
+  Prisma,
+  UserRole,
+} from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { CreateLeadManualDto } from '../dto/create-lead-manual.dto';
 import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
 import { UpdateLeadFollowUpDto } from '../dto/update-lead-followup.dto';
-import { LeadAllocationService } from './lead-allocation.service';
+import { allocationPoolFor, LeadAllocationService } from './lead-allocation.service';
 import { formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
 import { LeadNotificationsService } from './lead-notifications.service';
 
@@ -21,6 +31,16 @@ import { LeadNotificationsService } from './lead-notifications.service';
 // whole org's leads) — shared by the lead list and its "new leads" dot so
 // the two always agree.
 const INDIVIDUAL_CONTRIBUTOR_ROLES: UserRole[] = [UserRole.AGENT, UserRole.PRESALES, UserRole.POSTSALES];
+
+// Who provided an Excel-uploaded lead — shown on the lead list and detail page.
+const IMPORT_BATCH_SUMMARY = {
+  select: {
+    id: true,
+    fileName: true,
+    createdAt: true,
+    uploadedBy: { select: { id: true, firstName: true, lastName: true, role: true } },
+  },
+} satisfies Prisma.LeadImportBatchDefaultArgs;
 
 @Injectable()
 export class LeadsService {
@@ -89,6 +109,7 @@ export class LeadsService {
         status: assignedToId ? LeadStatus.ASSIGNED : LeadStatus.NEW,
         assignedToId,
         assignedAt: assignedToId ? new Date() : null,
+        intakeChannel: LeadIntakeChannel.MANUAL,
         referredByName: dto.referredByName,
         referredByEmail: dto.referredByEmail,
         referredByPhone: dto.referredByPhone,
@@ -143,7 +164,8 @@ export class LeadsService {
       return { lead, deduplicated: true };
     }
 
-    const assignedToId = await this.allocationService.selectAssignee(organizationId);
+    // Portal leads are hot leads, handled by a Manager (see LeadsWebhookService.ingest).
+    const assignedToId = await this.allocationService.selectManagerAssignee(organizationId);
 
     const lead = await this.prisma.lead.create({
       data: {
@@ -159,6 +181,8 @@ export class LeadsService {
         status: assignedToId ? LeadStatus.ASSIGNED : LeadStatus.NEW,
         assignedToId,
         assignedAt: assignedToId ? new Date() : null,
+        intakeChannel: LeadIntakeChannel.PLATFORM,
+        leadTemperature: LeadTemperature.HOT,
       },
     });
 
@@ -166,13 +190,17 @@ export class LeadsService {
       data: {
         leadId: lead.id,
         type: LeadActivityType.CREATED,
-        description: `Lead ingested from portal ${dto.source} (external id: ${dto.sourceLeadId})${assignedToId ? ' and auto-assigned' : ''}`,
-        metadata: { assignedToId, source: dto.source },
+        description: `Hot lead ingested from portal ${dto.source} (external id: ${dto.sourceLeadId})${
+          assignedToId ? ' and auto-assigned to a manager' : ''
+        }`,
+        metadata: { assignedToId, source: dto.source, intakeChannel: LeadIntakeChannel.PLATFORM },
       },
     });
 
     await this.leadNotifications.notifyCaptured(lead, formatSourceLabel(dto.source));
-    await this.leadNotifications.notifyAssigned(lead, { how: `auto-assigned from ${formatSourceLabel(dto.source)}` });
+    await this.leadNotifications.notifyAssigned(lead, {
+      how: `a hot lead from ${formatSourceLabel(dto.source)} — follow it up yourself`,
+    });
 
     return { lead, deduplicated: false };
   }
@@ -195,6 +223,11 @@ export class LeadsService {
     });
     if (!target) {
       throw new BadRequestException('assignedToId does not reference an active user in your organization');
+    }
+
+    // Hot leads from platforms are followed up by Managers, not presales.
+    if (lead.intakeChannel === LeadIntakeChannel.PLATFORM && target.role !== UserRole.MANAGER) {
+      throw new BadRequestException('This is a hot lead from a platform — it can only be assigned to a Manager');
     }
 
     const wasAssigned = Boolean(lead.assignedToId);
@@ -243,6 +276,7 @@ export class LeadsService {
       include: {
         assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
         project: { select: { id: true, name: true } },
+        importBatch: IMPORT_BATCH_SUMMARY,
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -283,6 +317,7 @@ export class LeadsService {
         activityLogs: { orderBy: { createdAt: 'desc' } },
         assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
         project: { select: { id: true, name: true } },
+        importBatch: IMPORT_BATCH_SUMMARY,
         // Lets the detail page show the WhatsApp chat for any lead that has
         // one — not only WHATSAPP-sourced leads, since a portal lead who
         // later messages on WhatsApp is matched onto their existing lead.
@@ -571,7 +606,8 @@ export class LeadsService {
    * every currently-lost lead in scope, if `leadIds` is omitted) to a
    * different eligible team member each — never back to whoever lost it.
    * Managers are scoped to leads currently/previously held by their own
-   * direct reports; Admins/Super Admins can shuffle any lost lead in the org.
+   * direct reports (plus hot leads they lost themselves, which go to another
+   * Manager); Admins/Super Admins can shuffle any lost lead in the org.
    */
   async shuffleLostLeads(actor: AuthenticatedUser, leadIds?: string[]) {
     if (!([UserRole.MANAGER, UserRole.ADMIN, UserRole.SUPER_ADMIN] as UserRole[]).includes(actor.role)) {
@@ -583,7 +619,10 @@ export class LeadsService {
         organizationId: actor.organizationId,
         status: LeadStatus.LOST,
         ...(leadIds ? { id: { in: leadIds } } : {}),
-        ...(actor.role === UserRole.MANAGER ? { assignedTo: { managerId: actor.userId } } : {}),
+        // A Manager's scope: their team's lost leads, plus hot leads they lost themselves.
+        ...(actor.role === UserRole.MANAGER
+          ? { OR: [{ assignedTo: { managerId: actor.userId } }, { assignedToId: actor.userId }] }
+          : {}),
       },
       include: { assignedTo: { select: { id: true } } },
     });
@@ -609,7 +648,12 @@ export class LeadsService {
    * one else is eligible right now.
    */
   private async reallocateLostLead(lead: Lead, excludeUserId: string, reason: string): Promise<Lead | null> {
-    const newAssigneeId = await this.allocationService.selectReassignee(lead.organizationId, excludeUserId, lead.projectId);
+    const newAssigneeId = await this.allocationService.selectReassignee(
+      lead.organizationId,
+      excludeUserId,
+      lead.projectId,
+      allocationPoolFor(lead.intakeChannel),
+    );
     if (!newAssigneeId) {
       return null;
     }

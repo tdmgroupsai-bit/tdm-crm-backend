@@ -249,6 +249,33 @@ enum LeadAllocationMode {
   PROJECT_WISE
 }
 
+// Which team a round-robin cursor rotates through: new leads from manual
+// entry, WhatsApp and Excel uploads go to PRESALES; hot leads from portals
+// and ads go straight to a MANAGER.
+enum LeadAllocationPool {
+  PRESALES
+  MANAGER
+}
+
+// How a lead first entered the CRM — decides who it's allocated to:
+//  PLATFORM     portal/ad webhooks (99acres, Meta ads…) — a hot lead,
+//               allocated to and followed up by a Manager
+//  BULK_UPLOAD  an Admin's Excel upload — split across the Managers'
+//               presales teams (see LeadImportBatch)
+//  MANUAL / WHATSAPP — allocated to Presales
+enum LeadIntakeChannel {
+  MANUAL
+  PLATFORM
+  WHATSAPP
+  BULK_UPLOAD
+}
+
+enum LeadImportStatus {
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
 enum AttendanceStatus {
   PRESENT
   HALF_DAY
@@ -335,6 +362,7 @@ model Organization {
 
   users                User[]
   leads                Lead[]
+  leadImportBatches    LeadImportBatch[]
   projects             Project[]
   platformIntegrations PlatformIntegration[]
   allocationStates     LeadAllocationState[]
@@ -421,6 +449,7 @@ model User {
 
   refreshTokens RefreshToken[]
   assignedLeads Lead[]            @relation("LeadAssignee")
+  leadImports   LeadImportBatch[] @relation("LeadImportUploadedBy")
   activityLogs  LeadActivityLog[] @relation("ActivityPerformedBy")
 
   auditLogsPerformed    UserAuditLog[]         @relation("AuditPerformedBy")
@@ -608,6 +637,14 @@ model Lead {
   assignedTo   User?     @relation("LeadAssignee", fields: [assignedToId], references: [id])
   assignedAt   DateTime?
 
+  // Null for leads created before channels were tracked — they keep the
+  // presales allocation rules they were created under.
+  intakeChannel LeadIntakeChannel?
+
+  // Set for leads from an Admin's Excel upload — who provided them, and when.
+  importBatchId String?
+  importBatch   LeadImportBatch? @relation(fields: [importBatchId], references: [id], onDelete: SetNull)
+
   // Manual-entry referral capture: who referred this lead in (not the
   // channel/LeadSource — a person's contact details), so the lead can be
   // traced back to the referrer on the detail page.
@@ -657,6 +694,7 @@ model Lead {
   @@index([organizationId, assignedToId, status])
   @@index([projectId, status])
   @@index([organizationId, nextFollowUpAt])
+  @@index([importBatchId])
   @@map("leads")
 }
 
@@ -678,6 +716,44 @@ model LeadActivityLog {
   @@index([performedById])
   @@index([leadId, type])
   @@map("lead_activity_logs")
+}
+
+// One Excel/CSV upload of leads by an Admin. The file is parsed up front,
+// then its rows are imported in the background while the uploader's screen
+// polls processedRows / totalRows for the progress bar.
+model LeadImportBatch {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  uploadedById String
+  uploadedBy   User   @relation("LeadImportUploadedBy", fields: [uploadedById], references: [id])
+
+  fileName String
+  status   LeadImportStatus @default(PROCESSING)
+
+  totalRows      Int
+  processedRows  Int @default(0)
+  createdCount   Int @default(0)
+  duplicateCount Int @default(0)
+  failedCount    Int @default(0)
+
+  // Rows that weren't imported, then rows with a value dropped: [{ row, message, level }].
+  issues         Json?
+  // Leads per assignee: [{ userId, name, managerId, managerName, count }].
+  allocation     Json?
+  // Sheet columns that don't map to a lead field and were skipped.
+  ignoredColumns String[]
+  error          String?
+
+  leads Lead[]
+
+  createdAt   DateTime  @default(now())
+  completedAt DateTime?
+
+  @@index([organizationId, createdAt])
+  @@index([status])
+  @@map("lead_import_batches")
 }
 
 model Project {
@@ -736,6 +812,18 @@ model Project {
   plotSizeUnit PlotSizeUnit? @default(SQFT)
 
   activePlatforms LeadSource[]
+
+  // Sales brochure (PDF or image), stored on the backend's disk as
+  // UPLOADS_DIR/brochures/<brochure_storage_key>. brochure_token is the
+  // unguessable id in its public link — the link is sent to customers over
+  // WhatsApp, so it's served without a login. The token survives replacing
+  // the file (links already sent keep working) and is cleared on removal.
+  brochureStorageKey String?   @map("brochure_storage_key")
+  brochureToken      String?   @unique @map("brochure_token")
+  brochureFileName   String?   @map("brochure_file_name")
+  brochureMimeType   String?   @map("brochure_mime_type")
+  brochureSizeBytes  Int?      @map("brochure_size_bytes")
+  brochureUploadedAt DateTime? @map("brochure_uploaded_at")
 
   isActive Boolean @default(true)
 
@@ -819,13 +907,16 @@ model LeadAllocationState {
   projectId String?
   project   Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
 
+  // Presales and manager rotations keep separate cursors.
+  pool LeadAllocationPool @default(PRESALES)
+
   lastAssignedUserId String?
   lastAssignedUser   User?   @relation("LastAssignedAllocation", fields: [lastAssignedUserId], references: [id])
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  @@unique([organizationId, projectId])
+  @@unique([organizationId, projectId, pool])
   @@index([organizationId])
   @@index([projectId])
   @@index([lastAssignedUserId])

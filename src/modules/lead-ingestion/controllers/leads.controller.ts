@@ -4,19 +4,28 @@ import {
   Delete,
   ForbiddenException,
   Get,
+  Header,
   Headers,
   Param,
   Patch,
   Post,
   Query,
+  StreamableFile,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { ApiBearerAuth, ApiBody, ApiConsumes, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
-import { LeadSource, LeadStatus } from '@prisma/client';
+import { LeadSource, LeadStatus, UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
+import { RolesGuard } from '../../../common/guards/roles.guard';
+import { Roles } from '../../../common/decorators/roles.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { LeadsService } from '../services/leads.service';
+import { LeadImportService } from '../services/lead-import.service';
+import { MAX_IMPORT_FILE_BYTES } from '../utils/lead-import.util';
 import { CreateLeadManualDto } from '../dto/create-lead-manual.dto';
 import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { AssignLeadDto } from '../dto/assign-lead.dto';
@@ -37,8 +46,46 @@ const PORTAL_SECRET_ENV_KEY: Partial<Record<LeadSource, string>> = {
 export class LeadsController {
   constructor(
     private readonly leadsService: LeadsService,
+    private readonly leadImportService: LeadImportService,
     private readonly configService: ConfigService,
   ) {}
+
+  @Post('import')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @ApiBearerAuth('access-token')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_IMPORT_FILE_BYTES, files: 1 } }))
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({ schema: { type: 'object', properties: { file: { type: 'string', format: 'binary' } } } })
+  @ApiOperation({
+    summary: 'Upload leads from an Excel (.xlsx) or CSV sheet (Admin only)',
+    description:
+      'The file is checked immediately; its rows are then imported in the background, shared equally across the ' +
+      "Managers' presales teams. Poll GET /leads/imports/:id for progress and the per-row outcome.",
+  })
+  importLeads(@CurrentUser() actor: AuthenticatedUser, @UploadedFile() file: Express.Multer.File | undefined) {
+    return this.leadImportService.startImport(actor, file);
+  }
+
+  @Get('import/template')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @ApiBearerAuth('access-token')
+  @Header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+  @Header('Content-Disposition', 'attachment; filename="lead-upload-template.xlsx"')
+  @ApiOperation({ summary: 'Download the Excel template for uploading leads (Admin only)' })
+  async importTemplate() {
+    return new StreamableFile(await this.leadImportService.buildTemplate());
+  }
+
+  @Get('imports/:id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: 'Progress and outcome of a lead upload (Admin only)' })
+  getImport(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
+    return this.leadImportService.getBatch(actor, id);
+  }
 
   @Post('manual')
   @UseGuards(JwtAuthGuard)

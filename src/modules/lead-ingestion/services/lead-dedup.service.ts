@@ -102,7 +102,12 @@ export class LeadDedupService {
         });
         if (!stillActive) assignedToId = null;
       }
-      assignedToId ??= await this.allocationService.selectAssignee(existing.organizationId, existing.projectId);
+      // A hot platform lead reopens with a Manager, like when it first came in.
+      assignedToId ??= await this.allocationService.selectAssigneeForChannel(
+        existing.organizationId,
+        existing.intakeChannel,
+        existing.projectId,
+      );
 
       lead = await this.prisma.lead.update({
         where: { id: existing.id },

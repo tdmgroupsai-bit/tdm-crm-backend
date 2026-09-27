@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import {
   LeadActivityType,
+  LeadIntakeChannel,
   LeadStatus,
   LeaveStatus,
   NotificationType,
@@ -313,8 +314,10 @@ export class UserDeletionService {
     );
   }
 
-  private countOpenLeads(userId: string) {
-    return this.prisma.lead.count({ where: { assignedToId: userId, status: { in: OPEN_LEAD_STATUSES } } });
+  private countOpenLeads(userId: string, intakeChannel?: LeadIntakeChannel) {
+    return this.prisma.lead.count({
+      where: { assignedToId: userId, status: { in: OPEN_LEAD_STATUSES }, ...(intakeChannel ? { intakeChannel } : {}) },
+    });
   }
 
   private countOpenTasks(userId: string) {
@@ -324,11 +327,17 @@ export class UserDeletionService {
   /**
    * Active users who can take over the target's open leads and tasks. A
    * Manager can only hand work to their own team (or keep it themselves);
-   * Admins can pick any active manager or sales person in the org.
+   * Admins can pick any active manager or sales person in the org. Open hot
+   * leads from platforms are Managers' work, so while the target holds any,
+   * only a Manager can take over.
    */
-  private findWorkCandidates(actor: AuthenticatedUser, target: User, onlyId?: string): Promise<Candidate[]> {
-    const eligible: Prisma.UserWhereInput =
-      actor.role === UserRole.MANAGER
+  private async findWorkCandidates(actor: AuthenticatedUser, target: User, onlyId?: string): Promise<Candidate[]> {
+    const holdsHotLeads = (await this.countOpenLeads(target.id, LeadIntakeChannel.PLATFORM)) > 0;
+    const eligible: Prisma.UserWhereInput = holdsHotLeads
+      ? actor.role === UserRole.MANAGER
+        ? { id: actor.userId }
+        : { role: UserRole.MANAGER }
+      : actor.role === UserRole.MANAGER
         ? { OR: [{ id: actor.userId }, { managerId: actor.userId, role: { in: SALES_ROLES } }] }
         : { role: { in: [UserRole.MANAGER, ...SALES_ROLES] } };
 

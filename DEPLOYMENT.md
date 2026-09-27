@@ -106,6 +106,7 @@ Create `nestjs-crm-backend/.env` on the server (never commit this file — it's 
 | `WEBHOOK_BASE_URL` | **Yes** | `https://api.yourcrm.com` | Public HTTPS origin, no trailing slash. Used to build the webhook URLs shown to org admins. |
 | `CORS_ORIGINS` | **Yes** | `https://app.yourcrm.com` | Comma-separated, no spaces, no trailing slash on each origin. |
 | `META_GRAPH_API_VERSION` | No | `v20.0` | Meta Graph API version for WhatsApp Cloud API calls. |
+| `UPLOADS_DIR` | No | `/app/uploads` | Where uploaded project brochures are stored (in a `brochures/` subfolder). Defaults to `./uploads` under the app's working directory — `/app/uploads` in Docker, where the root `docker-compose.yml` mounts the `backend_uploads` volume. Must be persistent storage: files written anywhere else are lost on redeploy. |
 
 **Do not** commit real values. Store the production `.env` via your secrets manager (e.g. Vault, 1Password, or the VPS's restricted-permission file system with `chmod 600`).
 
@@ -220,6 +221,10 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+
+        # Project brochures can be up to 25 MB and lead sheets up to 10 MB;
+        # Nginx rejects bodies over 1 MB by default.
+        client_max_body_size 30m;
     }
 
     # Optional: basic protection for the auth + webhook surface.
@@ -276,6 +281,7 @@ Run this on every deploy that includes new migrations, **before** restarting the
 ## 10. Backups
 
 - **Database**: schedule daily `pg_dump` (Docker: `docker compose exec postgres pg_dump -U $POSTGRES_USER $POSTGRES_DB | gzip > backup-$(date +%F).sql.gz`), retained off-server (S3-compatible storage or another host). Test restores periodically.
+- **Uploaded brochures**: back up the `UPLOADS_DIR` folder alongside the database (Docker: the `backend_uploads` volume, e.g. `docker run --rm -v <project>_backend_uploads:/data -v $PWD:/backup alpine tar czf /backup/uploads-$(date +%F).tgz -C /data .`). The database only records which file belongs to which project.
 - **`CREDENTIALS_ENCRYPTION_KEY`**: back this up separately and securely (secrets manager) — if it's lost, all encrypted WhatsApp access tokens in the database become permanently undecryptable and every org must reconnect WhatsApp.
 - **`.env` files**: keep a secure copy outside the server (secrets manager), since a server rebuild otherwise loses all generated secrets.
 

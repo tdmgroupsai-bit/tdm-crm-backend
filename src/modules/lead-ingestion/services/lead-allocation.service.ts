@@ -1,11 +1,58 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { AttendanceStatus, LeadAllocationMode, LeadStatus, LeaveStatus, UserRole } from '@prisma/client';
+import {
+  AttendanceStatus,
+  LeadAllocationMode,
+  LeadAllocationPool,
+  LeadIntakeChannel,
+  LeadStatus,
+  LeaveStatus,
+  UserRole,
+} from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 
 function startOfDay(input: Date = new Date()): Date {
   const d = new Date(input);
   d.setHours(0, 0, 0, 0);
   return d;
+}
+
+/** Hot leads from portals/ads are a Manager's to handle; every other channel goes to Presales. */
+export function allocationPoolFor(channel: LeadIntakeChannel | null | undefined): LeadAllocationPool {
+  return channel === LeadIntakeChannel.PLATFORM ? LeadAllocationPool.MANAGER : LeadAllocationPool.PRESALES;
+}
+
+const POOL_ROLE: Record<LeadAllocationPool, UserRole> = {
+  PRESALES: UserRole.PRESALES,
+  MANAGER: UserRole.MANAGER,
+};
+
+export interface TeamSplitTeam {
+  managerId: string | null;
+  managerName: string | null;
+  members: { id: string; name: string }[];
+}
+
+/**
+ * Hands out assignees for one Excel upload: every Manager's presales team
+ * gets an equal share of the leads whatever its size, and within a team
+ * the leads rotate across its members.
+ */
+export class TeamSplitter {
+  private turn = 0;
+  private readonly memberTurn: number[];
+
+  constructor(readonly teams: TeamSplitTeam[]) {
+    this.memberTurn = teams.map(() => 0);
+  }
+
+  /** The next lead's assignee, or null when there's no one to hand leads to. */
+  next(): { userId: string; name: string; team: TeamSplitTeam } | null {
+    if (this.teams.length === 0) return null;
+    const teamIndex = this.turn++ % this.teams.length;
+    const team = this.teams[teamIndex];
+    const member = team.members[this.memberTurn[teamIndex]++ % team.members.length];
+    return { userId: member.id, name: member.name, team };
+  }
 }
 
 /**
@@ -17,6 +64,8 @@ function startOfDay(input: Date = new Date()): Date {
  * the next lead goes to whoever is next after them in a fixed, deterministic
  * ordering of eligible PRESALES users. This guarantees every eligible member
  * gets an equal share over time regardless of how fast they close leads.
+ * Hot leads from portal/ad platforms rotate the same way across Managers,
+ * on a cursor of their own (the MANAGER pool).
  *
  * Isolated behind this service so the assignment algorithm can be swapped
  * out or made configurable per-organization without touching the ingestion
@@ -25,8 +74,6 @@ function startOfDay(input: Date = new Date()): Date {
 @Injectable()
 export class LeadAllocationService {
   private readonly logger = new Logger(LeadAllocationService.name);
-
-  private readonly ELIGIBLE_ROLE: UserRole = UserRole.PRESALES;
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -78,7 +125,13 @@ export class LeadAllocationService {
 
     const unavailableUserIds = await this.getUnavailableUserIds(eligibleUserIds);
 
-    const assigneeId = await this.rotateAndPersist(organizationId, scopeProjectId, eligibleUserIds, unavailableUserIds);
+    const assigneeId = await this.rotateAndPersist(
+      organizationId,
+      scopeProjectId,
+      LeadAllocationPool.PRESALES,
+      eligibleUserIds,
+      unavailableUserIds,
+    );
 
     if (!assigneeId) {
       this.logger.warn(
@@ -87,6 +140,124 @@ export class LeadAllocationService {
     }
 
     return assigneeId;
+  }
+
+  /**
+   * Picks the Manager a hot lead from a portal/ad platform goes to: a
+   * round robin across every active Manager in the organization (projects
+   * don't narrow it), skipping anyone absent or on leave today. Follows the
+   * AutoPilot switch like every other channel.
+   *
+   * @returns The chosen manager's id, or null to leave the lead unassigned.
+   */
+  async selectManagerAssignee(organizationId: string): Promise<string | null> {
+    const organization = await this.prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { autoAllocationEnabled: true },
+    });
+
+    if (organization && !organization.autoAllocationEnabled) {
+      this.logger.log(`AutoPilot is off for org ${organizationId}; leaving hot lead unassigned for manual allocation`);
+      return null;
+    }
+
+    const managerIds = await this.getOrgWidePool(organizationId, LeadAllocationPool.MANAGER);
+    if (managerIds.length === 0) {
+      this.logger.warn(`No active Managers to hand a hot lead to in org ${organizationId}`);
+      return null;
+    }
+
+    const unavailableUserIds = await this.getUnavailableUserIds(managerIds);
+    const assigneeId = await this.rotateAndPersist(
+      organizationId,
+      null,
+      LeadAllocationPool.MANAGER,
+      managerIds,
+      unavailableUserIds,
+    );
+
+    if (!assigneeId) {
+      this.logger.warn(
+        `All ${managerIds.length} Manager(s) are absent/on leave today in org ${organizationId}; leaving hot lead unassigned`,
+      );
+    }
+
+    return assigneeId;
+  }
+
+  /** New-lead allocation for a lead's channel: a Manager for hot platform leads, Presales otherwise. */
+  selectAssigneeForChannel(
+    organizationId: string,
+    channel: LeadIntakeChannel | null | undefined,
+    projectId?: string | null,
+  ): Promise<string | null> {
+    return allocationPoolFor(channel) === LeadAllocationPool.MANAGER
+      ? this.selectManagerAssignee(organizationId)
+      : this.selectAssignee(organizationId, projectId);
+  }
+
+  /**
+   * Builds the splitter for one Excel upload. Teams are the Managers'
+   * active presales; anyone absent or on leave today is left out, and a
+   * team with no one available sits this upload out. Project-wise mode and
+   * AutoPilot don't apply — the Admin asked for these leads to be shared.
+   *
+   * Teams — and members within a team — that have received the fewest
+   * uploaded leads so far go first, so shares stay even across uploads too,
+   * not just within one file.
+   */
+  async createTeamSplitter(organizationId: string): Promise<TeamSplitter> {
+    const presales = await this.prisma.user.findMany({
+      where: { organizationId, role: UserRole.PRESALES, isActive: true, isDeleted: false },
+      select: {
+        id: true,
+        firstName: true,
+        lastName: true,
+        managerId: true,
+        manager: { select: { firstName: true, lastName: true } },
+      },
+      orderBy: { id: 'asc' },
+    });
+
+    const unavailable = await this.getUnavailableUserIds(presales.map((p) => p.id));
+    const available = presales.filter((p) => !unavailable.has(p.id));
+    if (available.length === 0) return new TeamSplitter([]);
+
+    const uploadedSoFar = await this.prisma.lead.groupBy({
+      by: ['assignedToId'],
+      where: {
+        organizationId,
+        intakeChannel: LeadIntakeChannel.BULK_UPLOAD,
+        assignedToId: { in: available.map((p) => p.id) },
+      },
+      _count: { _all: true },
+    });
+    const countByUser = new Map(uploadedSoFar.map((c) => [c.assignedToId as string, c._count._all]));
+    const countOf = (id: string) => countByUser.get(id) ?? 0;
+
+    // Presales without a manager still get leads, as a team of their own.
+    const teamsByManager = new Map<string | null, TeamSplitTeam>();
+    for (const p of available) {
+      let team = teamsByManager.get(p.managerId);
+      if (!team) {
+        team = {
+          managerId: p.managerId,
+          managerName: p.manager ? `${p.manager.firstName} ${p.manager.lastName}` : null,
+          members: [],
+        };
+        teamsByManager.set(p.managerId, team);
+      }
+      team.members.push({ id: p.id, name: `${p.firstName} ${p.lastName}` });
+    }
+
+    const teams = [...teamsByManager.values()];
+    const teamTotal = (t: TeamSplitTeam) => t.members.reduce((sum, m) => sum + countOf(m.id), 0);
+    for (const team of teams) {
+      team.members.sort((a, b) => countOf(a.id) - countOf(b.id) || a.id.localeCompare(b.id));
+    }
+    teams.sort((a, b) => teamTotal(a) - teamTotal(b) || (a.managerId ?? '').localeCompare(b.managerId ?? ''));
+
+    return new TeamSplitter(teams);
   }
 
   /**
@@ -101,24 +272,34 @@ export class LeadAllocationService {
    * whoever in the eligible pool currently has the fewest open leads, which
    * both balances load and needs no extra state.
    *
+   * A hot lead (MANAGER pool) only ever moves to a different Manager.
+   *
    * @returns The chosen user's id, or null if no one else is eligible today.
    */
-  async selectReassignee(organizationId: string, excludeUserId: string, projectId?: string | null): Promise<string | null> {
-    const organization = await this.prisma.organization.findUnique({
-      where: { id: organizationId },
-      select: { leadAllocationMode: true },
-    });
+  async selectReassignee(
+    organizationId: string,
+    excludeUserId: string,
+    projectId?: string | null,
+    pool: LeadAllocationPool = LeadAllocationPool.PRESALES,
+  ): Promise<string | null> {
+    let eligibleUserIds: string[] = [];
 
-    const wantsProjectPool = organization?.leadAllocationMode === LeadAllocationMode.PROJECT_WISE && !!projectId;
-
-    let eligibleUserIds: string[] = wantsProjectPool ? await this.getProjectPresalesPool(organizationId, projectId!) : [];
+    if (pool === LeadAllocationPool.PRESALES) {
+      const organization = await this.prisma.organization.findUnique({
+        where: { id: organizationId },
+        select: { leadAllocationMode: true },
+      });
+      if (organization?.leadAllocationMode === LeadAllocationMode.PROJECT_WISE && projectId) {
+        eligibleUserIds = await this.getProjectPresalesPool(organizationId, projectId);
+      }
+    }
     if (eligibleUserIds.length === 0) {
-      eligibleUserIds = await this.getOrgWidePool(organizationId);
+      eligibleUserIds = await this.getOrgWidePool(organizationId, pool);
     }
     eligibleUserIds = eligibleUserIds.filter((id) => id !== excludeUserId);
 
     if (eligibleUserIds.length === 0) {
-      this.logger.warn(`No other eligible PRESALES team member to reassign a lost lead to in org ${organizationId}`);
+      this.logger.warn(`No other eligible ${POOL_ROLE[pool]} to reassign a lost lead to in org ${organizationId}`);
       return null;
     }
 
@@ -179,13 +360,16 @@ export class LeadAllocationService {
     return new Set([...absentOrOnLeaveToday.map((a) => a.userId), ...onApprovedLeave.map((l) => l.userId)]);
   }
 
-  private async getOrgWidePool(organizationId: string): Promise<string[]> {
+  private async getOrgWidePool(
+    organizationId: string,
+    pool: LeadAllocationPool = LeadAllocationPool.PRESALES,
+  ): Promise<string[]> {
     const users = await this.prisma.user.findMany({
       where: {
         organizationId,
         isActive: true,
         isDeleted: false,
-        role: this.ELIGIBLE_ROLE,
+        role: POOL_ROLE[pool],
       },
       select: { id: true },
       orderBy: { id: 'asc' },
@@ -201,7 +385,7 @@ export class LeadAllocationService {
           organizationId,
           isActive: true,
           isDeleted: false,
-          role: this.ELIGIBLE_ROLE,
+          role: UserRole.PRESALES,
         },
       },
       select: { presalesId: true },
@@ -212,8 +396,8 @@ export class LeadAllocationService {
 
   /**
    * Advances the round-robin cursor for the given scope (organizationId +
-   * projectId, where a null projectId means "org-wide") and returns the
-   * next user in line.
+   * projectId + pool, where a null projectId means "org-wide") and returns
+   * the next user in line.
    *
    * Runs inside a transaction and takes a row lock (`SELECT ... FOR UPDATE`)
    * on the cursor row so concurrent allocations for the same scope (e.g. two
@@ -223,19 +407,20 @@ export class LeadAllocationService {
   private async rotateAndPersist(
     organizationId: string,
     projectId: string | null,
+    pool: LeadAllocationPool,
     eligibleUserIds: string[],
     unavailableUserIds: Set<string>,
   ): Promise<string | null> {
     return this.prisma.$transaction(async (tx) => {
       let state = await tx.leadAllocationState.findFirst({
-        where: { organizationId, projectId },
+        where: { organizationId, projectId, pool },
       });
 
       if (!state) {
         // First lead ever for this scope: create the cursor row now. The
         // insert itself holds the row lock for the rest of this transaction.
         state = await tx.leadAllocationState.create({
-          data: { organizationId, projectId, lastAssignedUserId: null },
+          data: { organizationId, projectId, pool, lastAssignedUserId: null },
         });
       } else {
         await tx.$queryRaw`SELECT id FROM lead_allocation_states WHERE id = ${state.id} FOR UPDATE`;
