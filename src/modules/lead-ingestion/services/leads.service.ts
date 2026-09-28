@@ -19,6 +19,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import { leadVisibilityWhere, managerLeadScope } from '../../../common/utils/lead-scope.util';
 import { CreateLeadManualDto } from '../dto/create-lead-manual.dto';
 import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
@@ -26,11 +27,6 @@ import { UpdateLeadFollowUpDto } from '../dto/update-lead-followup.dto';
 import { allocationPoolFor, LeadAllocationService } from './lead-allocation.service';
 import { formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
 import { LeadNotificationsService } from './lead-notifications.service';
-
-// Roles that only ever see the leads assigned to them (everyone else sees the
-// whole org's leads) — shared by the lead list and its "new leads" dot so
-// the two always agree.
-const INDIVIDUAL_CONTRIBUTOR_ROLES: UserRole[] = [UserRole.AGENT, UserRole.PRESALES, UserRole.POSTSALES];
 
 // Who provided an Excel-uploaded lead — shown on the lead list and detail page.
 const IMPORT_BATCH_SUMMARY = {
@@ -212,9 +208,16 @@ export class LeadsService {
 
     const lead = await this.prisma.lead.findUnique({
       where: { id: leadId },
-      include: { assignedTo: { select: { firstName: true, lastName: true } } },
+      include: { assignedTo: { select: { firstName: true, lastName: true, managerId: true } } },
     });
     if (!lead || lead.organizationId !== actor.organizationId) {
+      throw new NotFoundException('Lead not found');
+    }
+
+    const isManager = actor.role === UserRole.MANAGER;
+    // A Manager can only move leads held by them or their team — anything
+    // else (another team's lead, or an unassigned one) is the Admin's.
+    if (isManager && lead.assignedToId !== actor.userId && lead.assignedTo?.managerId !== actor.userId) {
       throw new NotFoundException('Lead not found');
     }
 
@@ -223,6 +226,17 @@ export class LeadsService {
     });
     if (!target) {
       throw new BadRequestException('assignedToId does not reference an active user in your organization');
+    }
+
+    // ...and can hand it to themselves, their own team, or another Manager —
+    // never straight into someone else's team.
+    if (
+      isManager &&
+      target.id !== actor.userId &&
+      target.managerId !== actor.userId &&
+      target.role !== UserRole.MANAGER
+    ) {
+      throw new ForbiddenException('Managers can only assign a lead to themselves, their own team, or another Manager');
     }
 
     // Hot leads from platforms are followed up by Managers, not presales.
@@ -271,7 +285,7 @@ export class LeadsService {
       where: {
         organizationId: actor.organizationId,
         ...(status ? { status } : {}),
-        ...(INDIVIDUAL_CONTRIBUTOR_ROLES.includes(actor.role) ? { assignedToId: actor.userId } : {}),
+        ...leadVisibilityWhere(actor),
       },
       include: {
         assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
@@ -284,10 +298,10 @@ export class LeadsService {
 
   /**
    * How many leads have come in since the caller last opened the Leads list
-   * — drives the "new" dot on the Leads nav item. Admins/Managers count
-   * every new lead in the org; individual contributors count leads newly
-   * allocated to them (including reassignments), matching what `findAll`
-   * shows each of them.
+   * — drives the "new" dot on the Leads nav item. Admins count every new
+   * lead in the org; everyone else counts leads newly allocated into what
+   * `findAll` shows them (their own, plus their team's for a Manager),
+   * including reassignments.
    */
   async countUnseen(actor: AuthenticatedUser): Promise<number> {
     const user = await this.prisma.user.findUnique({
@@ -296,12 +310,14 @@ export class LeadsService {
     });
     if (!user) return 0;
 
+    const isPrivileged = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
+
     return this.prisma.lead.count({
       where: {
         organizationId: actor.organizationId,
-        ...(INDIVIDUAL_CONTRIBUTOR_ROLES.includes(actor.role)
-          ? { assignedToId: actor.userId, assignedAt: { gt: user.leadsSeenAt } }
-          : { createdAt: { gt: user.leadsSeenAt } }),
+        ...(isPrivileged
+          ? { createdAt: { gt: user.leadsSeenAt } }
+          : { AND: [leadVisibilityWhere(actor), { assignedAt: { gt: user.leadsSeenAt } }] }),
       },
     });
   }
@@ -311,8 +327,13 @@ export class LeadsService {
   }
 
   async findOne(actor: AuthenticatedUser, id: string) {
-    const lead = await this.prisma.lead.findUnique({
-      where: { id },
+    const lead = await this.prisma.lead.findFirst({
+      where: {
+        id,
+        organizationId: actor.organizationId,
+        // A Manager can't open another team's (or an unassigned) lead.
+        ...(actor.role === UserRole.MANAGER ? managerLeadScope(actor.userId) : {}),
+      },
       include: {
         activityLogs: { orderBy: { createdAt: 'desc' } },
         assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
@@ -325,7 +346,7 @@ export class LeadsService {
       },
     });
 
-    if (!lead || lead.organizationId !== actor.organizationId) {
+    if (!lead) {
       throw new NotFoundException('Lead not found');
     }
 
@@ -605,24 +626,22 @@ export class LeadsService {
    * Bulk "shuffle" action for Manual mode: reassigns the given lost leads (or
    * every currently-lost lead in scope, if `leadIds` is omitted) to a
    * different eligible team member each — never back to whoever lost it.
-   * Managers are scoped to leads currently/previously held by their own
-   * direct reports (plus hot leads they lost themselves, which go to another
-   * Manager); Admins/Super Admins can shuffle any lost lead in the org.
+   * A Manager's shuffle stays inside their own team: only their direct
+   * reports' lost leads, handed only to another of their direct reports.
+   * Admins/Super Admins can shuffle any lost lead across the whole org.
    */
   async shuffleLostLeads(actor: AuthenticatedUser, leadIds?: string[]) {
     if (!([UserRole.MANAGER, UserRole.ADMIN, UserRole.SUPER_ADMIN] as UserRole[]).includes(actor.role)) {
       throw new ForbiddenException('Only Managers, Admins, or Super Admins can shuffle lost leads');
     }
+    const teamManagerId = actor.role === UserRole.MANAGER ? actor.userId : null;
 
     const lostLeads = await this.prisma.lead.findMany({
       where: {
         organizationId: actor.organizationId,
         status: LeadStatus.LOST,
         ...(leadIds ? { id: { in: leadIds } } : {}),
-        // A Manager's scope: their team's lost leads, plus hot leads they lost themselves.
-        ...(actor.role === UserRole.MANAGER
-          ? { OR: [{ assignedTo: { managerId: actor.userId } }, { assignedToId: actor.userId }] }
-          : {}),
+        ...(teamManagerId ? { assignedTo: { managerId: teamManagerId } } : {}),
       },
       include: { assignedTo: { select: { id: true } } },
     });
@@ -630,7 +649,12 @@ export class LeadsService {
     const results: { leadId: string; reassignedToId: string | null }[] = [];
     for (const lead of lostLeads) {
       if (!lead.assignedToId) continue;
-      const reallocated = await this.reallocateLostLead(lead, lead.assignedToId, `manual shuffle by ${actor.email}`);
+      const reallocated = await this.reallocateLostLead(
+        lead,
+        lead.assignedToId,
+        `manual shuffle by ${actor.email}`,
+        teamManagerId,
+      );
       results.push({ leadId: lead.id, reassignedToId: reallocated?.assignedToId ?? null });
     }
 
@@ -645,14 +669,21 @@ export class LeadsService {
    * Hands a lost lead to a different eligible team member (excluding
    * whoever just lost it) and flips it back to ASSIGNED so it re-enters the
    * new owner's active pipeline. Returns null (leaving the lead LOST) if no
-   * one else is eligible right now.
+   * one else is eligible right now. `teamManagerId` keeps the lead inside
+   * that Manager's team.
    */
-  private async reallocateLostLead(lead: Lead, excludeUserId: string, reason: string): Promise<Lead | null> {
+  private async reallocateLostLead(
+    lead: Lead,
+    excludeUserId: string,
+    reason: string,
+    teamManagerId: string | null = null,
+  ): Promise<Lead | null> {
     const newAssigneeId = await this.allocationService.selectReassignee(
       lead.organizationId,
       excludeUserId,
       lead.projectId,
       allocationPoolFor(lead.intakeChannel),
+      teamManagerId,
     );
     if (!newAssigneeId) {
       return null;

@@ -260,8 +260,10 @@ enum LeadAllocationPool {
 // How a lead first entered the CRM — decides who it's allocated to:
 //  PLATFORM     portal/ad webhooks (99acres, Meta ads…) — a hot lead,
 //               allocated to and followed up by a Manager
-//  BULK_UPLOAD  an Admin's Excel upload — split across the Managers'
-//               presales teams (see LeadImportBatch)
+//  BULK_UPLOAD  an Excel upload — an Admin's is split across every
+//               Manager's presales team; a Manager's across their own team
+//               and the teams of the Managers they picked as collaborators
+//               (see LeadImportBatch)
 //  MANUAL / WHATSAPP — allocated to Presales
 enum LeadIntakeChannel {
   MANUAL
@@ -447,10 +449,12 @@ model User {
   manager       User?   @relation("UserManager", fields: [managerId], references: [id])
   directReports User[]  @relation("UserManager")
 
-  refreshTokens RefreshToken[]
-  assignedLeads Lead[]            @relation("LeadAssignee")
-  leadImports   LeadImportBatch[] @relation("LeadImportUploadedBy")
-  activityLogs  LeadActivityLog[] @relation("ActivityPerformedBy")
+  refreshTokens            RefreshToken[]
+  assignedLeads            Lead[]                   @relation("LeadAssignee")
+  leadImports              LeadImportBatch[]        @relation("LeadImportUploadedBy")
+  // Uploads by another Manager that shared leads with this Manager's team.
+  leadImportCollaborations LeadImportCollaborator[] @relation("LeadImportCollaborations")
+  activityLogs             LeadActivityLog[]        @relation("ActivityPerformedBy")
 
   auditLogsPerformed    UserAuditLog[]         @relation("AuditPerformedBy")
   auditLogsAsTarget     UserAuditLog[]         @relation("AuditTargetUser")
@@ -746,7 +750,17 @@ model LeadImportBatch {
   ignoredColumns String[]
   error          String?
 
-  leads Lead[]
+  // The sheet exactly as uploaded, kept on disk under
+  // UPLOADS_DIR/lead-imports so an Admin can download it later. Null for
+  // uploads made before files were kept.
+  fileStorageKey String?
+  fileMimeType   String?
+  fileSizeBytes  Int?
+
+  leads         Lead[]
+  // Managers whose teams the uploading Manager chose to share this sheet
+  // with, on top of their own team. Always empty for an Admin's upload.
+  collaborators LeadImportCollaborator[]
 
   createdAt   DateTime  @default(now())
   completedAt DateTime?
@@ -754,6 +768,18 @@ model LeadImportBatch {
   @@index([organizationId, createdAt])
   @@index([status])
   @@map("lead_import_batches")
+}
+
+model LeadImportCollaborator {
+  batchId String
+  batch   LeadImportBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+
+  managerId String
+  manager   User   @relation("LeadImportCollaborations", fields: [managerId], references: [id])
+
+  @@id([batchId, managerId])
+  @@index([managerId])
+  @@map("lead_import_collaborators")
 }
 
 model Project {

@@ -7,6 +7,7 @@ import { LeadsWebhookService } from './services/leads-webhook.service';
 import { LeadDedupService } from './services/lead-dedup.service';
 import { LeadNotificationsService } from './services/lead-notifications.service';
 import { LeadImportService } from './services/lead-import.service';
+import { LeadImportStorageService } from './services/lead-import-storage.service';
 
 @Module({
   controllers: [LeadsController, LeadsWebhookController],
@@ -17,6 +18,7 @@ import { LeadImportService } from './services/lead-import.service';
     LeadDedupService,
     LeadNotificationsService,
     LeadImportService,
+    LeadImportStorageService,
   ],
   exports: [LeadsService, LeadAllocationService, LeadsWebhookService, LeadDedupService, LeadNotificationsService],
 })

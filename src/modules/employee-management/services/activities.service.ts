@@ -2,6 +2,7 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import { EmployeeActivity, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import { managerLeadScope } from '../../../common/utils/lead-scope.util';
 import {
   businessDateOnly,
   businessDaysBetween,
@@ -33,7 +34,12 @@ export class ActivitiesService {
 
     if (dto.leadId) {
       const lead = await this.prisma.lead.findFirst({
-        where: { id: dto.leadId, organizationId: actor.organizationId },
+        where: {
+          id: dto.leadId,
+          organizationId: actor.organizationId,
+          // A Manager can only log work against their own or their team's leads.
+          ...(actor.role === UserRole.MANAGER ? managerLeadScope(actor.userId) : {}),
+        },
       });
       if (!lead) {
         throw new NotFoundException('leadId does not reference a lead in your organization');

@@ -3,6 +3,7 @@ import { Lead, UserRole, WhatsAppIntegrationStatus, WhatsAppMessageDirection, Wh
 import { PrismaService } from '../../../prisma/prisma.service';
 import { EncryptionService } from '../../../common/crypto/encryption.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import { leadVisibilityWhere } from '../../../common/utils/lead-scope.util';
 import { MetaApiError, MetaWhatsAppClientService } from './meta-whatsapp-client.service';
 
 const SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -23,19 +24,15 @@ export class WhatsAppMessagingService {
    * channels who later messaged in (matched by phone number) — each with
    * its most recent message for a preview snippet.
    * Scoping mirrors LeadsService.findAll exactly — individual contributors
-   * (Agent/Presales/Postsales) see only their own assigned leads; Manager/
-   * Admin/Super Admin see the whole organization's WhatsApp leads.
+   * (Agent/Presales/Postsales) see only their own assigned leads, Managers
+   * their own and their team's, Admin/Super Admin the whole organization's.
    */
   async listInbox(actor: AuthenticatedUser) {
-    const isIndividualContributor = ([UserRole.AGENT, UserRole.PRESALES, UserRole.POSTSALES] as UserRole[]).includes(
-      actor.role,
-    );
-
     const leads = await this.prisma.lead.findMany({
       where: {
         organizationId: actor.organizationId,
         whatsappMessages: { some: {} },
-        ...(isIndividualContributor ? { assignedToId: actor.userId } : {}),
+        ...leadVisibilityWhere(actor),
       },
       include: {
         assignedTo: { select: { id: true, firstName: true, lastName: true } },

@@ -205,10 +205,20 @@ export class LeadAllocationService {
    * Teams — and members within a team — that have received the fewest
    * uploaded leads so far go first, so shares stay even across uploads too,
    * not just within one file.
+   *
+   * @param managerIds A Manager's upload: only these Managers' teams (their
+   *   own plus the collaborators they picked) share the sheet. Omitted for an
+   *   Admin's upload, which every team shares.
    */
-  async createTeamSplitter(organizationId: string): Promise<TeamSplitter> {
+  async createTeamSplitter(organizationId: string, managerIds?: string[]): Promise<TeamSplitter> {
     const presales = await this.prisma.user.findMany({
-      where: { organizationId, role: UserRole.PRESALES, isActive: true, isDeleted: false },
+      where: {
+        organizationId,
+        role: UserRole.PRESALES,
+        isActive: true,
+        isDeleted: false,
+        ...(managerIds ? { managerId: { in: managerIds } } : {}),
+      },
       select: {
         id: true,
         firstName: true,
@@ -274,6 +284,8 @@ export class LeadAllocationService {
    *
    * A hot lead (MANAGER pool) only ever moves to a different Manager.
    *
+   * @param teamManagerId When set (a Manager's own shuffle), only that
+   *   Manager's direct reports are eligible — the lead never leaves the team.
    * @returns The chosen user's id, or null if no one else is eligible today.
    */
   async selectReassignee(
@@ -281,7 +293,20 @@ export class LeadAllocationService {
     excludeUserId: string,
     projectId?: string | null,
     pool: LeadAllocationPool = LeadAllocationPool.PRESALES,
+    teamManagerId?: string | null,
   ): Promise<string | null> {
+    const teamMemberIds = teamManagerId
+      ? new Set(
+          (
+            await this.prisma.user.findMany({
+              where: { organizationId, managerId: teamManagerId },
+              select: { id: true },
+            })
+          ).map((u) => u.id),
+        )
+      : null;
+    const inScope = (ids: string[]) => (teamMemberIds ? ids.filter((id) => teamMemberIds.has(id)) : ids);
+
     let eligibleUserIds: string[] = [];
 
     if (pool === LeadAllocationPool.PRESALES) {
@@ -290,16 +315,20 @@ export class LeadAllocationService {
         select: { leadAllocationMode: true },
       });
       if (organization?.leadAllocationMode === LeadAllocationMode.PROJECT_WISE && projectId) {
-        eligibleUserIds = await this.getProjectPresalesPool(organizationId, projectId);
+        eligibleUserIds = inScope(await this.getProjectPresalesPool(organizationId, projectId));
       }
     }
     if (eligibleUserIds.length === 0) {
-      eligibleUserIds = await this.getOrgWidePool(organizationId, pool);
+      eligibleUserIds = inScope(await this.getOrgWidePool(organizationId, pool));
     }
     eligibleUserIds = eligibleUserIds.filter((id) => id !== excludeUserId);
 
     if (eligibleUserIds.length === 0) {
-      this.logger.warn(`No other eligible ${POOL_ROLE[pool]} to reassign a lost lead to in org ${organizationId}`);
+      this.logger.warn(
+        `No other eligible ${POOL_ROLE[pool]} to reassign a lost lead to in ${
+          teamManagerId ? `manager ${teamManagerId}'s team` : `org ${organizationId}`
+        }`,
+      );
       return null;
     }
 

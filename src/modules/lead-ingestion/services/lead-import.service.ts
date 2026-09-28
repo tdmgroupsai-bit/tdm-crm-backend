@@ -2,11 +2,20 @@ import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleIni
 import { extname } from 'path';
 import { Readable } from 'stream';
 import { Workbook, Worksheet } from 'exceljs';
-import { LeadActivityType, LeadImportStatus, LeadIntakeChannel, LeadSource, LeadStatus, Prisma } from '@prisma/client';
+import {
+  LeadActivityType,
+  LeadImportStatus,
+  LeadIntakeChannel,
+  LeadSource,
+  LeadStatus,
+  Prisma,
+  UserRole,
+} from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { uploadedFileName } from '../../../common/utils/upload.util';
 import { LeadAllocationService } from './lead-allocation.service';
+import { LeadImportStorageService, SHEET_MIME_TYPES } from './lead-import-storage.service';
 import { formatLeadNumber, formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
 import { BulkAllocationRow, LeadNotificationsService } from './lead-notifications.service';
 import {
@@ -66,15 +75,35 @@ const PROGRESS_FLUSH_MS = 750;
 const MAX_TEXT_LENGTH = 2000;
 
 const BATCH_INCLUDE = {
-  uploadedBy: { select: { id: true, firstName: true, lastName: true } },
+  uploadedBy: { select: { id: true, firstName: true, lastName: true, role: true } },
+  collaborators: { select: { manager: { select: { id: true, firstName: true, lastName: true } } } },
 } satisfies Prisma.LeadImportBatchInclude;
 
+type BatchWithRelations = Prisma.LeadImportBatchGetPayload<{ include: typeof BATCH_INCLUDE }>;
+
 /**
- * Admin "upload leads from Excel": the file is read and checked up front
- * (a bad file is rejected before anything is saved), then its rows are
- * imported in the background — each one deduplicated by phone number,
- * marked as provided by the Admin, and shared equally across the Managers'
- * presales teams — while the Admin's screen polls the batch for progress.
+ * The batch as the API returns it: collaborators flattened to the Managers
+ * themselves, and the stored file's disk key swapped for a `hasFile` flag.
+ */
+function toBatchResponse({ collaborators, fileStorageKey, ...batch }: BatchWithRelations) {
+  return { ...batch, hasFile: !!fileStorageKey, collaborators: collaborators.map((c) => c.manager) };
+}
+
+function uploaderLabel(role: UserRole, name: string): string {
+  return `${role === UserRole.MANAGER ? 'Manager' : 'Admin'} ${name}`;
+}
+
+/**
+ * "Upload leads from Excel", for Admins and Managers: the file is read and
+ * checked up front (a bad file is rejected before anything is saved) and
+ * kept on disk for the Admin to download later, then its rows are imported
+ * in the background — each one deduplicated by phone number and marked as
+ * provided by the uploader — while the uploader's screen polls the batch for
+ * progress.
+ *
+ * An Admin's sheet is shared equally across every Manager's presales team.
+ * A Manager's is shared across their own team plus the teams of any other
+ * Managers they picked as collaborators.
  */
 @Injectable()
 export class LeadImportService implements OnModuleInit {
@@ -85,6 +114,7 @@ export class LeadImportService implements OnModuleInit {
     private readonly allocationService: LeadAllocationService,
     private readonly dedupService: LeadDedupService,
     private readonly leadNotifications: LeadNotificationsService,
+    private readonly storage: LeadImportStorageService,
   ) {}
 
   /** Imports run inside this process, so one still "processing" at startup was cut off by a restart. */
@@ -103,7 +133,7 @@ export class LeadImportService implements OnModuleInit {
     }
   }
 
-  async startImport(actor: AuthenticatedUser, file: Express.Multer.File | undefined) {
+  async startImport(actor: AuthenticatedUser, file: Express.Multer.File | undefined, collaboratorIds: string[] = []) {
     if (!file) {
       throw new BadRequestException('Choose an Excel (.xlsx) or CSV file to upload');
     }
@@ -120,40 +150,148 @@ export class LeadImportService implements OnModuleInit {
       throw new BadRequestException('Upload an Excel (.xlsx) or CSV file');
     }
 
+    const collaborators = await this.resolveCollaborators(actor, collaboratorIds);
     const sheet = await this.parseFile(file.buffer, ext);
     const uploader = await this.prisma.user.findUniqueOrThrow({
       where: { id: actor.userId },
       select: { firstName: true, lastName: true },
     });
 
-    const batch = await this.prisma.leadImportBatch.create({
-      data: {
-        organizationId: actor.organizationId,
-        uploadedById: actor.userId,
-        fileName,
-        totalRows: sheet.rows.length,
-        ignoredColumns: sheet.ignoredColumns,
-      },
-      include: BATCH_INCLUDE,
-    });
+    const storageKey = await this.storage.save(file.buffer, ext);
+    let batch: BatchWithRelations;
+    try {
+      batch = await this.prisma.leadImportBatch.create({
+        data: {
+          organizationId: actor.organizationId,
+          uploadedById: actor.userId,
+          fileName,
+          totalRows: sheet.rows.length,
+          ignoredColumns: sheet.ignoredColumns,
+          fileStorageKey: storageKey,
+          fileMimeType: SHEET_MIME_TYPES[ext],
+          fileSizeBytes: file.size,
+          collaborators: { create: collaborators.map((c) => ({ managerId: c.id })) },
+        },
+        include: BATCH_INCLUDE,
+      });
+    } catch (error) {
+      await this.storage.delete(storageKey);
+      throw error;
+    }
+
+    // A Manager's sheet stays with their own team and their collaborators'.
+    const teamManagerIds =
+      actor.role === UserRole.MANAGER ? [actor.userId, ...collaborators.map((c) => c.id)] : undefined;
 
     // Deliberately not awaited: the response returns right away and the
     // uploader's screen polls getBatch() for progress. processBatch never
     // rejects — any failure is recorded on the batch.
-    void this.processBatch(batch.id, actor, `${uploader.firstName} ${uploader.lastName}`, fileName, sheet);
+    void this.processBatch(batch.id, actor, `${uploader.firstName} ${uploader.lastName}`, fileName, sheet, {
+      teamManagerIds,
+      collaboratorNames: collaborators.map((c) => `${c.firstName} ${c.lastName}`),
+    });
 
-    return batch;
+    return toBatchResponse(batch);
   }
 
+  /** One upload's progress and outcome — a Manager can only follow their own uploads. */
   async getBatch(actor: AuthenticatedUser, id: string) {
     const batch = await this.prisma.leadImportBatch.findFirst({
-      where: { id, organizationId: actor.organizationId },
+      where: {
+        id,
+        organizationId: actor.organizationId,
+        ...(actor.role === UserRole.MANAGER ? { uploadedById: actor.userId } : {}),
+      },
       include: BATCH_INCLUDE,
     });
     if (!batch) {
       throw new NotFoundException('Upload not found');
     }
-    return batch;
+    return toBatchResponse(batch);
+  }
+
+  /**
+   * Every sheet uploaded in the org, newest first — for the Admin's upload
+   * history: when, by whom, shared with which collaborators, and how it went.
+   * Row-level issues are left out here; getBatch has them.
+   */
+  async listBatches(actor: AuthenticatedUser, page = 1, pageSize = 25) {
+    const where: Prisma.LeadImportBatchWhereInput = { organizationId: actor.organizationId };
+    const [batches, total] = await Promise.all([
+      this.prisma.leadImportBatch.findMany({
+        where,
+        include: BATCH_INCLUDE,
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+      }),
+      this.prisma.leadImportBatch.count({ where }),
+    ]);
+
+    return {
+      items: batches.map(({ issues: _issues, ...batch }) => toBatchResponse({ ...batch, issues: null })),
+      total,
+      page,
+      pageSize,
+    };
+  }
+
+  /** The sheet exactly as it was uploaded, for the Admin to download. */
+  async openFile(actor: AuthenticatedUser, id: string) {
+    const batch = await this.prisma.leadImportBatch.findFirst({
+      where: { id, organizationId: actor.organizationId },
+      select: { fileName: true, fileStorageKey: true, fileMimeType: true },
+    });
+    if (!batch) {
+      throw new NotFoundException('Upload not found');
+    }
+    if (!batch.fileStorageKey) {
+      throw new NotFoundException('The original file wasn’t kept for this upload — it was made before uploaded sheets were stored');
+    }
+
+    const file = await this.storage.open(batch.fileStorageKey);
+    if (!file) {
+      this.logger.warn(`Lead sheet file ${batch.fileStorageKey} for upload ${id} is missing from disk`);
+      throw new NotFoundException('The original file for this upload is missing from storage');
+    }
+
+    return {
+      ...file,
+      fileName: batch.fileName,
+      mimeType: batch.fileMimeType ?? 'application/octet-stream',
+    };
+  }
+
+  /**
+   * The Managers a Manager chose to share their sheet with. Their own team
+   * always gets a share, so they can't pick themselves; an Admin's upload
+   * already goes to every team, so it takes no collaborators.
+   */
+  private async resolveCollaborators(actor: AuthenticatedUser, ids: string[]) {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return [];
+
+    if (actor.role !== UserRole.MANAGER) {
+      throw new BadRequestException('Collaborators are only picked on a Manager’s upload — an Admin’s upload is shared across every team');
+    }
+    if (unique.includes(actor.userId)) {
+      throw new BadRequestException('Your own team always gets a share — only pick other managers as collaborators');
+    }
+
+    const managers = await this.prisma.user.findMany({
+      where: {
+        id: { in: unique },
+        organizationId: actor.organizationId,
+        role: UserRole.MANAGER,
+        isActive: true,
+        isDeleted: false,
+      },
+      select: { id: true, firstName: true, lastName: true },
+    });
+    if (managers.length !== unique.length) {
+      throw new BadRequestException('One or more collaborators aren’t active managers in your organization');
+    }
+    return managers;
   }
 
   /** Blank upload sheet with the expected columns, plus an instructions sheet. */
@@ -188,7 +326,7 @@ export class LeadImportService implements OnModuleInit {
     for (const note of [
       'Enter one lead per row on the Leads sheet, starting right under the header row.',
       'A lead whose mobile number is already in the CRM is skipped, not duplicated.',
-      'Uploaded leads are shared equally across the managers’ presales teams, and marked as provided by you.',
+      'Leads are marked as provided by you. An Admin’s upload is shared equally across every manager’s presales team; a Manager’s across their own team and the teams of any managers they pick to collaborate with.',
       `Up to ${MAX_IMPORT_ROWS.toLocaleString('en-IN')} leads and 10 MB per file. Columns not listed above are ignored.`,
     ]) {
       help.addRow({ header: 'Note', hint: note });
@@ -279,8 +417,21 @@ export class LeadImportService implements OnModuleInit {
     uploaderName: string,
     fileName: string,
     sheet: ParsedSheet,
+    { teamManagerIds, collaboratorNames }: { teamManagerIds?: string[]; collaboratorNames: string[] },
   ): Promise<void> {
     const { organizationId } = actor;
+    const providedBy = uploaderLabel(actor.role, uploaderName);
+    // With nobody available in the chosen teams, a Manager's leads fall back
+    // to the Manager themselves — left unassigned, they'd drop out of view
+    // (unassigned leads are the Admin's to hand out).
+    const fallbackAssignee =
+      actor.role === UserRole.MANAGER
+        ? {
+            userId: actor.userId,
+            name: uploaderName,
+            team: { managerId: actor.userId, managerName: uploaderName, members: [] },
+          }
+        : null;
     const counts = { processedRows: 0, createdCount: 0, duplicateCount: 0, failedCount: 0 };
     // Rows that weren't imported are kept apart from mere warnings, so a
     // sheet full of warnings can't crowd them out of the stored list.
@@ -294,7 +445,7 @@ export class LeadImportService implements OnModuleInit {
     let failure: string | null = null;
 
     try {
-      const splitter = await this.allocationService.createTeamSplitter(organizationId);
+      const splitter = await this.allocationService.createTeamSplitter(organizationId, teamManagerIds);
       const projects = await this.prisma.project.findMany({ where: { organizationId }, select: { id: true, name: true } });
       const projectIdByName = new Map(projects.map((p) => [p.name.trim().toLowerCase(), p.id]));
       const rowByPhone = new Map<string, number>();
@@ -330,8 +481,11 @@ export class LeadImportService implements OnModuleInit {
           }
 
           warnings.forEach(addIssue);
-          const assignee = splitter.next();
-          const team = assignee?.team.managerName ? ` (${assignee.team.managerName}’s team)` : '';
+          const assignee = splitter.next() ?? fallbackAssignee;
+          const team =
+            assignee?.team.managerName && assignee.userId !== assignee.team.managerId
+              ? ` (${assignee.team.managerName}’s team)`
+              : '';
 
           await this.prisma.lead.create({
             data: {
@@ -348,7 +502,7 @@ export class LeadImportService implements OnModuleInit {
               activityLogs: {
                 create: {
                   type: LeadActivityType.CREATED,
-                  description: `Lead provided by Admin ${uploaderName} via Excel upload (${fileName}, row ${row.rowNumber})${
+                  description: `Lead provided by ${providedBy} via Excel upload (${fileName}, row ${row.rowNumber})${
                     assignee ? ` and assigned to ${assignee.name}${team}` : ' — no presales team member was available, so it was left unassigned'
                   }`,
                   performedById: actor.userId,
@@ -416,7 +570,8 @@ export class LeadImportService implements OnModuleInit {
 
     await this.leadNotifications.notifyBulkUpload({
       organizationId,
-      uploader: { id: actor.userId, name: uploaderName },
+      uploader: { id: actor.userId, name: uploaderName, role: actor.role },
+      collaboratorNames,
       fileName,
       createdCount: counts.createdCount,
       allocation: allocationRows,

@@ -2,6 +2,7 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import { NotificationType, Task, TaskPriority, TaskStatus, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import { managerLeadScope } from '../../../common/utils/lead-scope.util';
 import { CreateTaskDto } from '../dto/create-task.dto';
 import { UpdateTaskDto } from '../dto/update-task.dto';
 import { TaskQueryDto, TaskSourceFilter } from '../dto/task-query.dto';
@@ -252,7 +253,14 @@ export class TasksService {
   }
 
   private async assertLeadInOrg(actor: AuthenticatedUser, leadId: string): Promise<void> {
-    const lead = await this.prisma.lead.findFirst({ where: { id: leadId, organizationId: actor.organizationId } });
+    const lead = await this.prisma.lead.findFirst({
+      where: {
+        id: leadId,
+        organizationId: actor.organizationId,
+        // A Manager can only link their own or their team's leads.
+        ...(actor.role === UserRole.MANAGER ? managerLeadScope(actor.userId) : {}),
+      },
+    });
     if (!lead) {
       throw new BadRequestException('leadId does not reference a lead in your organization');
     }

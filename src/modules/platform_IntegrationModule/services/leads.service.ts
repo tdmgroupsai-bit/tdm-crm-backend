@@ -1,17 +1,9 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { Prisma, UserRole } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { LeadQueryDto } from '../dto/lead-query.dto';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
-
-// Assumption (flagged to the user, not yet confirmed either way):
-// these three roles see only leads assigned to them; everyone else
-// (MANAGER and above) sees all leads in the org.
-const SELF_SCOPED_ROLES: UserRole[] = [
-  UserRole.AGENT,
-  UserRole.PRESALES,
-  UserRole.POSTSALES,
-];
+import { leadVisibilityWhere } from '../../../common/utils/lead-scope.util';
 
 @Injectable()
 export class LeadsService {
@@ -24,11 +16,7 @@ export class LeadsService {
   ) {
 
      console.log('HIT WITH QUERY-----------------------------------------------------------------:', query);
-    const where: Prisma.LeadWhereInput = { organizationId };
-
-    if (SELF_SCOPED_ROLES.includes(user.role)) {
-      where.assignedToId = user.userId;
-    }
+    const where: Prisma.LeadWhereInput = { organizationId, ...leadVisibilityWhere(user) };
 
     if (query.source) where.source = query.source;
     if (query.status) where.status = query.status;
@@ -62,11 +50,7 @@ export class LeadsService {
   ) {
           console.log('Get All Leads--------------------:'); // add this
 
-    const where: Prisma.LeadWhereInput = { id, organizationId };
-
-    if (SELF_SCOPED_ROLES.includes(user.role)) {
-      where.assignedToId = user.userId;
-    }
+    const where: Prisma.LeadWhereInput = { id, organizationId, ...leadVisibilityWhere(user) };
 
     const lead = await this.prisma.lead.findFirst({ where });
 

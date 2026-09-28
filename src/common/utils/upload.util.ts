@@ -12,3 +12,9 @@ export function uploadedFileName(file: Express.Multer.File, maxLength = 150): st
   // Trim from the front so the extension survives.
   return name.slice(-maxLength) || 'file';
 }
+
+/** `attachment`/`inline` header value that survives non-ASCII file names. */
+export function contentDisposition(type: 'inline' | 'attachment', fileName: string): string {
+  const ascii = fileName.replace(/[^\x20-\x7e]|["\\]/g, '_');
+  return `${type}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(fileName)}`;
+}

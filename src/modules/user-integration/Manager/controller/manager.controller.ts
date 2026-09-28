@@ -98,6 +98,13 @@ export class ManagerController {
     return this.managerService.assignToProject(actor, id, dto.projectId);
   }
 
+  @Get('peers')
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: 'The other active Managers in the org — who a manager can hand one of their leads over to' })
+  findPeers(@CurrentUser() actor: AuthenticatedUser) {
+    return this.managerService.findPeerManagers(actor);
+  }
+
   @Patch('leads/:leadId/assign')
   @ApiBearerAuth('access-token')
   @ApiOperation({ summary: "Assign a lead to one of the manager's own team members" })

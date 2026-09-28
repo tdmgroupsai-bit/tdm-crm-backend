@@ -2,12 +2,7 @@ import { Controller, Get, Param, ParseUUIDPipe, Query, Res, StreamableFile } fro
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { ProjectsService } from '../services/projects.service';
-
-/** `attachment`/`inline` header value that survives non-ASCII file names. */
-function contentDisposition(type: 'inline' | 'attachment', fileName: string): string {
-  const ascii = fileName.replace(/[^\x20-\x7e]|["\\]/g, '_');
-  return `${type}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(fileName)}`;
-}
+import { contentDisposition } from '../../../../common/utils/upload.util';
 
 /**
  * Project brochures by their public link. Deliberately unauthenticated:

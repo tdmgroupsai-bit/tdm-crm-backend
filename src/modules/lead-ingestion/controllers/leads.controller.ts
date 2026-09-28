@@ -10,6 +10,7 @@ import {
   Patch,
   Post,
   Query,
+  Res,
   StreamableFile,
   UploadedFile,
   UseGuards,
@@ -18,6 +19,7 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiBody, ApiConsumes, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
+import type { Response } from 'express';
 import { LeadSource, LeadStatus, UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
@@ -26,6 +28,9 @@ import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/curre
 import { LeadsService } from '../services/leads.service';
 import { LeadImportService } from '../services/lead-import.service';
 import { MAX_IMPORT_FILE_BYTES } from '../utils/lead-import.util';
+import { contentDisposition } from '../../../common/utils/upload.util';
+import { ImportLeadsDto } from '../dto/import-leads.dto';
+import { LeadImportQueryDto } from '../dto/lead-import-query.dto';
 import { CreateLeadManualDto } from '../dto/create-lead-manual.dto';
 import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { AssignLeadDto } from '../dto/assign-lead.dto';
@@ -52,39 +57,83 @@ export class LeadsController {
 
   @Post('import')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.ADMIN)
+  @Roles(UserRole.ADMIN, UserRole.MANAGER)
   @ApiBearerAuth('access-token')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_IMPORT_FILE_BYTES, files: 1 } }))
   @ApiConsumes('multipart/form-data')
-  @ApiBody({ schema: { type: 'object', properties: { file: { type: 'string', format: 'binary' } } } })
-  @ApiOperation({
-    summary: 'Upload leads from an Excel (.xlsx) or CSV sheet (Admin only)',
-    description:
-      'The file is checked immediately; its rows are then imported in the background, shared equally across the ' +
-      "Managers' presales teams. Poll GET /leads/imports/:id for progress and the per-row outcome.",
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', format: 'binary' },
+        collaboratorIds: { type: 'array', items: { type: 'string' } },
+      },
+    },
   })
-  importLeads(@CurrentUser() actor: AuthenticatedUser, @UploadedFile() file: Express.Multer.File | undefined) {
-    return this.leadImportService.startImport(actor, file);
+  @ApiOperation({
+    summary: 'Upload leads from an Excel (.xlsx) or CSV sheet (Admin or Manager)',
+    description:
+      'The file is checked immediately and kept for the Admin to download; its rows are then imported in the ' +
+      "background. An Admin's upload is shared equally across every Manager's presales team; a Manager's across " +
+      'their own team plus the teams of the Managers named in `collaboratorIds`. Poll GET /leads/imports/:id for ' +
+      'progress and the per-row outcome.',
+  })
+  importLeads(
+    @CurrentUser() actor: AuthenticatedUser,
+    @UploadedFile() file: Express.Multer.File | undefined,
+    @Body() dto: ImportLeadsDto,
+  ) {
+    return this.leadImportService.startImport(actor, file, dto.collaboratorIds);
   }
 
   @Get('import/template')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.ADMIN)
+  @Roles(UserRole.ADMIN, UserRole.MANAGER)
   @ApiBearerAuth('access-token')
   @Header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
   @Header('Content-Disposition', 'attachment; filename="lead-upload-template.xlsx"')
-  @ApiOperation({ summary: 'Download the Excel template for uploading leads (Admin only)' })
+  @ApiOperation({ summary: 'Download the Excel template for uploading leads (Admin or Manager)' })
   async importTemplate() {
     return new StreamableFile(await this.leadImportService.buildTemplate());
   }
 
-  @Get('imports/:id')
+  @Get('imports')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.ADMIN)
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: 'Progress and outcome of a lead upload (Admin only)' })
+  @ApiOperation({
+    summary: 'Every uploaded lead sheet, newest first — who uploaded it, when, its collaborators and outcome (Admin only)',
+  })
+  listImports(@CurrentUser() actor: AuthenticatedUser, @Query() query: LeadImportQueryDto) {
+    return this.leadImportService.listBatches(actor, query.page, query.pageSize);
+  }
+
+  @Get('imports/:id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN, UserRole.MANAGER)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: 'Progress and outcome of a lead upload (Admin, or the Manager who uploaded it)' })
   getImport(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
     return this.leadImportService.getBatch(actor, id);
+  }
+
+  @Get('imports/:id/file')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: 'Download an uploaded lead sheet exactly as it was uploaded (Admin only)' })
+  async downloadImportFile(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Param('id') id: string,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const file = await this.leadImportService.openFile(actor, id);
+    res.set({ 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store' });
+    return new StreamableFile(file.stream, {
+      type: file.mimeType,
+      length: file.size,
+      disposition: contentDisposition('attachment', file.fileName),
+    });
   }
 
   @Post('manual')

@@ -221,6 +221,25 @@ export class ManagerService {
     return this.leadsService.assign(actor, leadId, teamMemberId);
   }
 
+  /**
+   * The org's other active Managers, names only — the one thing a Manager
+   * may do across teams is hand a lead over to another Manager, so this is
+   * all they get to see of the other teams.
+   */
+  async findPeerManagers(actor: AuthenticatedUser) {
+    return this.prisma.user.findMany({
+      where: {
+        organizationId: actor.organizationId,
+        role: UserRole.MANAGER,
+        isActive: true,
+        isDeleted: false,
+        id: { not: actor.userId },
+      },
+      select: { id: true, firstName: true, lastName: true },
+      orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }],
+    });
+  }
+
   /** What deleting this team member would hand over, and which teammates can take it. */
   async getTeamMemberDeletionImpact(actor: AuthenticatedUser, id: string) {
     await this.assertOwnsTeamMember(actor, id);

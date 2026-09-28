@@ -3,9 +3,6 @@ import { Lead, LeadIntakeChannel, NotificationType, UserRole } from '@prisma/cli
 import { PrismaService } from '../../../prisma/prisma.service';
 import { formatLeadNumber } from './lead-dedup.service';
 
-// Everyone who oversees the whole lead pipeline — both roles see every lead
-// in the org, so both hear about every new one.
-const LEAD_CAPTURE_RECIPIENT_ROLES: UserRole[] = [UserRole.ADMIN, UserRole.MANAGER];
 
 export interface LeadAssignmentContext {
   /** How the lead reached them, e.g. "auto-assigned from Magic Bricks" or "assigned by a@b.com". */
@@ -26,7 +23,9 @@ export interface BulkAllocationRow {
 
 export interface BulkUploadSummary {
   organizationId: string;
-  uploader: { id: string; name: string };
+  uploader: { id: string; name: string; role: UserRole };
+  /** Managers a Manager's upload was shared with — empty for an Admin's. */
+  collaboratorNames: string[];
   fileName: string;
   createdCount: number;
   allocation: BulkAllocationRow[];
@@ -38,8 +37,10 @@ function plural(count: number, noun: string): string {
 
 /**
  * In-app notifications for the lead pipeline:
- *  - LEAD_CAPTURED: every active Admin and Manager in the org, whenever a new
- *    lead is saved from any channel (portal webhook, WhatsApp, manual entry)
+ *  - LEAD_CAPTURED: every active Admin in the org, plus the Manager whose
+ *    team the lead went to, whenever a new lead is saved from any channel
+ *    (portal webhook, WhatsApp, manual entry) — other Managers never hear
+ *    about leads outside their team
  *  - LEAD_ASSIGNED: the team member a lead is allocated to — auto-allocation
  *    on capture, a manual (re)assignment, or a lost-lead reshuffle
  *  - an Excel upload sends one summary per person instead of one per lead
@@ -61,10 +62,21 @@ export class LeadNotificationsService {
    */
   async notifyCaptured(lead: Lead, channel: string, capturedById?: string | null): Promise<void> {
     try {
+      const assignee = lead.assignedToId
+        ? await this.prisma.user.findUnique({
+            where: { id: lead.assignedToId },
+            select: { firstName: true, lastName: true, managerId: true },
+          })
+        : null;
+
       const recipients = await this.prisma.user.findMany({
         where: {
           organizationId: lead.organizationId,
-          role: { in: LEAD_CAPTURE_RECIPIENT_ROLES },
+          // Admins oversee every lead; a Manager only the ones their team got.
+          OR: [
+            { role: UserRole.ADMIN },
+            ...(assignee?.managerId ? [{ id: assignee.managerId, role: UserRole.MANAGER }] : []),
+          ],
           isActive: true,
           isDeleted: false,
           // The assignee gets the more specific LEAD_ASSIGNED instead.
@@ -73,13 +85,6 @@ export class LeadNotificationsService {
         select: { id: true },
       });
       if (recipients.length === 0) return;
-
-      const assignee = lead.assignedToId
-        ? await this.prisma.user.findUnique({
-            where: { id: lead.assignedToId },
-            select: { firstName: true, lastName: true },
-          })
-        : null;
 
       const isHot = lead.intakeChannel === LeadIntakeChannel.PLATFORM;
 
@@ -123,14 +128,23 @@ export class LeadNotificationsService {
   }
 
   /**
-   * One summary per person for an Admin's Excel upload, rather than one
+   * One summary per person for an Excel upload, rather than one
    * notification per lead: each presales member hears how many leads they
-   * got, each Manager how many went to their team, and the other Admins
-   * that the upload happened.
+   * got, each Manager how many went to their team, and the Admins (other
+   * than the uploader) that the upload happened. The uploader already saw
+   * all of this on their own screen, so they get nothing.
    */
-  async notifyBulkUpload({ organizationId, uploader, fileName, createdCount, allocation }: BulkUploadSummary): Promise<void> {
+  async notifyBulkUpload({
+    organizationId,
+    uploader,
+    collaboratorNames,
+    fileName,
+    createdCount,
+    allocation,
+  }: BulkUploadSummary): Promise<void> {
     if (createdCount === 0) return;
-    const providedBy = `Provided by Admin ${uploader.name} via Excel upload (${fileName})`;
+    const uploaderRole = uploader.role === UserRole.MANAGER ? 'Manager' : 'Admin';
+    const providedBy = `Provided by ${uploaderRole} ${uploader.name} via Excel upload (${fileName})`;
 
     try {
       const data: {
@@ -139,7 +153,7 @@ export class LeadNotificationsService {
         type: NotificationType;
         title: string;
         message: string;
-      }[] = allocation.map((row) => ({
+      }[] = allocation.filter((row) => row.userId !== uploader.id).map((row) => ({
         organizationId,
         userId: row.userId,
         type: NotificationType.LEAD_ASSIGNED,
@@ -149,7 +163,7 @@ export class LeadNotificationsService {
 
       const teams = new Map<string, BulkAllocationRow[]>();
       for (const row of allocation) {
-        if (!row.managerId) continue;
+        if (!row.managerId || row.managerId === uploader.id) continue;
         teams.set(row.managerId, [...(teams.get(row.managerId) ?? []), row]);
       }
       for (const [managerId, rows] of teams) {
@@ -174,10 +188,12 @@ export class LeadNotificationsService {
           organizationId,
           userId: id,
           type: NotificationType.LEAD_CAPTURED,
-          title: `${plural(createdCount, 'lead')} uploaded by ${uploader.name}`,
+          title: `${plural(createdCount, 'lead')} uploaded by ${uploaderRole} ${uploader.name}`,
           message: `From ${fileName} — ${
             assigned > 0 ? `${assigned} shared across ${plural(teamCount, 'presales team')}` : 'none could be assigned yet'
-          }${assigned > 0 && assigned < createdCount ? `, ${createdCount - assigned} left unassigned` : ''}.`,
+          }${assigned > 0 && assigned < createdCount ? `, ${createdCount - assigned} left unassigned` : ''}${
+            collaboratorNames.length > 0 ? `. Collaborators: ${collaboratorNames.join(', ')}` : ''
+          }.`,
         });
       }
 

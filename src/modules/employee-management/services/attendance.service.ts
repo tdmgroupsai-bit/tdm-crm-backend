@@ -3,6 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { Attendance, AttendanceMarkedBy, AttendanceStatus, LeaveStatus, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import { leadVisibilityWhere } from '../../../common/utils/lead-scope.util';
 import { BUSINESS_TIMEZONE, businessDateOnly, businessStartOfMonth } from '../../../common/utils/business-date.util';
 import { CheckInDto } from '../dto/check-in.dto';
 import { CheckOutDto } from '../dto/check-out.dto';
@@ -10,10 +11,6 @@ import { AttendanceRangeQueryDto } from '../dto/attendance-range-query.dto';
 
 const startOfDay = businessDateOnly;
 const startOfMonth = businessStartOfMonth;
-
-// Roles that only ever see their own assigned leads (mirrors LeadsService.findAll),
-// so they may only report work against those leads at check-out.
-const OWN_LEADS_ONLY_ROLES: UserRole[] = [UserRole.PRESALES, UserRole.POSTSALES, UserRole.AGENT];
 
 // Included on every attendance read so the check-out work report (summary
 // + leads worked on) travels with the record wherever it's shown.
@@ -108,7 +105,8 @@ export class AttendanceService {
         where: {
           id: { in: leadIds },
           organizationId: actor.organizationId,
-          ...(OWN_LEADS_ONLY_ROLES.includes(actor.role) ? { assignedToId: actor.userId } : {}),
+          // Only leads the reporter can see (mirrors LeadsService.findAll).
+          ...leadVisibilityWhere(actor),
         },
       });
       if (matchingLeads !== leadIds.length) {
