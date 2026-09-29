@@ -74,8 +74,9 @@ export const IMPORT_COLUMNS: ImportColumn[] = [
     header: 'Mobile No.',
     aliases: ['Mobile', 'Mobile Number', 'Phone', 'Phone Number', 'Phone No', 'Contact', 'Contact Number', 'Contact No', 'WhatsApp Number'],
     required: true,
-    hint: 'Required. 7–15 digits, with or without +91.',
-    example: '+919876543210',
+    hint:
+      'Required. 7–15 digits, with or without +91. For more than one number, separate them with commas — the first is the main number, the rest are saved as alternate numbers of the same lead. Keep this column formatted as Text, or Excel turns comma-separated numbers into one long number.',
+    example: '+919876543210, 9123456789',
   },
   { field: 'email', header: 'Email', aliases: ['Email ID', 'Email Address', 'E-mail', 'Mail'], hint: 'Optional.', example: 'ravi.kumar@example.com' },
   {
@@ -270,6 +271,40 @@ export function parsePhone(value: CellInput): string | undefined {
   const text = typeof value === 'number' ? String(Math.round(value)) : cellText(value);
   const compact = text.replace(/[\s\-().]/g, '');
   return PHONE_PATTERN.test(compact) ? compact : undefined;
+}
+
+// Commas are the documented separator; ; / | and line breaks are accepted too.
+const PHONE_LIST_SEPARATOR = /[,;/|\n]+/;
+// A number cell longer than this can't be one phone number: it's usually
+// "98765 43210,91234 56789" that Excel read as a single number (commas as
+// thousands separators), with digits already lost to rounding.
+const MAX_PHONE_NUMBER_CELL = 999_999_999_999_999;
+
+export interface ParsedPhones {
+  /** Valid numbers in the order written, repeats dropped — the first is the main number. */
+  phones: string[];
+  /** Parts that aren't a valid number, as written. */
+  invalid: string[];
+  /** The cell is a number too long to be a phone number (see MAX_PHONE_NUMBER_CELL). */
+  mangled: boolean;
+}
+
+/** A "Mobile No." cell holding one number or several, comma-separated. */
+export function parsePhones(value: CellInput): ParsedPhones {
+  if (typeof value === 'number' && Math.abs(value) > MAX_PHONE_NUMBER_CELL) {
+    return { phones: [], invalid: [], mangled: true };
+  }
+  const parts = typeof value === 'number' ? [value] : cellText(value).split(PHONE_LIST_SEPARATOR);
+  const phones: string[] = [];
+  const invalid: string[] = [];
+  for (const part of parts) {
+    const text = cellText(part);
+    if (!text) continue;
+    const phone = parsePhone(part);
+    if (!phone) invalid.push(text);
+    else if (!phones.includes(phone)) phones.push(phone);
+  }
+  return { phones, invalid, mangled: false };
 }
 
 export function parseEmail(value: CellInput): string | undefined {

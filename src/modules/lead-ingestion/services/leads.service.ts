@@ -25,7 +25,7 @@ import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
 import { UpdateLeadFollowUpDto } from '../dto/update-lead-followup.dto';
 import { allocationPoolFor, LeadAllocationService } from './lead-allocation.service';
-import { formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
+import { alternatePhoneFields, formatLeadNumber, formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
 import { LeadNotificationsService } from './lead-notifications.service';
 
 // Who provided an Excel-uploaded lead — shown on the lead list and detail page.
@@ -59,7 +59,7 @@ export class LeadsService {
     actor: AuthenticatedUser,
     dto: CreateLeadManualDto,
   ): Promise<Lead & { deduplicated: boolean; reopened: boolean }> {
-    const samePerson = await this.dedupService.findExistingByPhone(actor.organizationId, dto.phone);
+    const samePerson = await this.dedupService.findExistingByPhone(actor.organizationId, [dto.phone, ...(dto.alternatePhones ?? [])]);
     if (samePerson) {
       const { lead, reopened } = await this.dedupService.recordReEnquiry(samePerson, {
         source: LeadSource.MANUAL,
@@ -99,6 +99,7 @@ export class LeadsService {
         fullName: dto.fullName,
         phone: dto.phone,
         phoneNormalized: normalizePhone(dto.phone),
+        ...alternatePhoneFields(dto.phone, dto.alternatePhones),
         email: dto.email,
         projectId: dto.projectId,
         propertyInterest: dto.propertyInterest,
@@ -509,9 +510,17 @@ export class LeadsService {
       throw new ForbiddenException("You do not have permission to update this lead's follow-up details");
     }
 
+    if (dto.alternatePhones?.length) {
+      const owner = await this.dedupService.findExistingByPhone(actor.organizationId, dto.alternatePhones);
+      if (owner && owner.id !== lead.id) {
+        throw new BadRequestException(`That number already belongs to another lead: ${owner.fullName} (${formatLeadNumber(owner.leadNumber)})`);
+      }
+    }
+
     const updated = await this.prisma.lead.update({
       where: { id: leadId },
       data: {
+        ...(dto.alternatePhones !== undefined ? alternatePhoneFields(lead.phone, dto.alternatePhones) : {}),
         lastContactedAt: dto.lastContactedAt !== undefined ? new Date(dto.lastContactedAt) : undefined,
         nextFollowUpAt: dto.nextFollowUpAt !== undefined ? new Date(dto.nextFollowUpAt) : undefined,
         siteVisitDate: dto.siteVisitDate !== undefined ? new Date(dto.siteVisitDate) : undefined,

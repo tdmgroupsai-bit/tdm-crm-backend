@@ -16,7 +16,7 @@ import { AuthenticatedUser } from '../../../common/decorators/current-user.decor
 import { uploadedFileName } from '../../../common/utils/upload.util';
 import { LeadAllocationService } from './lead-allocation.service';
 import { LeadImportStorageService, SHEET_MIME_TYPES } from './lead-import-storage.service';
-import { formatLeadNumber, formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
+import { alternatePhoneFields, formatLeadNumber, formatSourceLabel, LeadDedupService, normalizePhones } from './lead-dedup.service';
 import { BulkAllocationRow, LeadNotificationsService } from './lead-notifications.service';
 import {
   CellInput,
@@ -35,7 +35,7 @@ import {
   parseBudget,
   parseDate,
   parseEmail,
-  parsePhone,
+  parsePhones,
   parsePlotSize,
   parseProbability,
   parsePurpose,
@@ -66,7 +66,7 @@ interface ParsedSheet {
   ignoredColumns: string[];
 }
 
-type LeadFields = Omit<Prisma.LeadUncheckedCreateInput, 'organizationId'>;
+type LeadFields = Omit<Prisma.LeadUncheckedCreateInput, 'organizationId' | 'alternatePhones'> & { alternatePhones: string[] };
 
 // Per kind (skipped rows / warnings) — keeps the batch row a sensible size; its counts stay exact regardless.
 const MAX_STORED_ISSUES = 500;
@@ -325,7 +325,9 @@ export class LeadImportService implements OnModuleInit {
     help.addRow({});
     for (const note of [
       'Enter one lead per row on the Leads sheet, starting right under the header row.',
-      'A lead whose mobile number is already in the CRM is skipped, not duplicated.',
+      'A lead with more than one mobile number: put them all in the Mobile No. cell separated by commas, e.g. "9876543210, 9123456789". The first is the main number; the others are saved as alternate numbers of the same lead.',
+      'Keep the Mobile No. column formatted as Text (Home → Number → Text) — otherwise Excel reads comma-separated numbers as one long number and the digits are lost.',
+      'A lead whose mobile number (any of them) is already in the CRM is skipped, not duplicated.',
       'Leads are marked as provided by you. An Admin’s upload is shared equally across every manager’s presales team; a Manager’s across their own team and the teams of any managers they pick to collaborate with.',
       `Up to ${MAX_IMPORT_ROWS.toLocaleString('en-IN')} leads and 10 MB per file. Columns not listed above are ignored.`,
     ]) {
@@ -460,16 +462,18 @@ export class LeadImportService implements OnModuleInit {
             continue;
           }
 
-          const phoneKey = normalizePhone(fields.phone);
-          const earlierRow = phoneKey ? rowByPhone.get(phoneKey) : undefined;
+          // Every number on the row — main and alternates — is checked, both
+          // against earlier rows of this sheet and against leads already saved.
+          const phoneKeys = normalizePhones([fields.phone, ...fields.alternatePhones]);
+          const earlierRow = phoneKeys.map((key) => rowByPhone.get(key)).find((r) => r !== undefined);
           if (earlierRow) {
             counts.duplicateCount++;
             addIssue({ row: row.rowNumber, level: 'duplicate', message: `Same mobile number as row ${earlierRow} — skipped` });
             continue;
           }
-          if (phoneKey) rowByPhone.set(phoneKey, row.rowNumber);
+          phoneKeys.forEach((key) => rowByPhone.set(key, row.rowNumber));
 
-          const existing = await this.dedupService.findExistingByPhone(organizationId, fields.phone);
+          const existing = await this.dedupService.findExistingByPhone(organizationId, phoneKeys);
           if (existing) {
             counts.duplicateCount++;
             addIssue({
@@ -491,7 +495,7 @@ export class LeadImportService implements OnModuleInit {
             data: {
               ...fields,
               organizationId,
-              phoneNormalized: phoneKey,
+              phoneNormalized: phoneKeys[0] ?? null,
               receivedAt: fields.receivedAt ?? new Date(),
               rawPayload: row.raw,
               status: assignee ? LeadStatus.ASSIGNED : LeadStatus.NEW,
@@ -608,13 +612,22 @@ export class LeadImportService implements OnModuleInit {
     const fullName = text('fullName')?.slice(0, 200);
     if (!fullName) return { warnings, error: 'Customer Name is empty — skipped' };
 
-    const phone = parsePhone(v.phone ?? null);
+    const { phones, invalid, mangled } = parsePhones(v.phone ?? null);
+    if (mangled) {
+      return {
+        warnings,
+        error:
+          'Mobile No. was turned into one long number by Excel — format the column as Text, re-type the numbers separated by commas, then upload again — skipped',
+      };
+    }
+    const [phone, ...otherPhones] = phones;
     if (!phone) {
       return {
         warnings,
         error: v.phone != null ? `Mobile No. "${cellText(v.phone)}" isn’t a valid number — skipped` : 'Mobile No. is empty — skipped',
       };
     }
+    for (const bad of invalid) warn(`Mobile No. "${bad}" isn’t a valid number — left out`);
 
     let source: LeadSource = DEFAULT_IMPORT_SOURCE;
     if (text('source')) {
@@ -641,6 +654,7 @@ export class LeadImportService implements OnModuleInit {
       fields: {
         fullName,
         phone,
+        ...alternatePhoneFields(phone, otherPhones),
         source,
         email: optional('email', 'Email', parseEmail),
         receivedAt: optional('leadDate', 'Lead Date', parseDate),

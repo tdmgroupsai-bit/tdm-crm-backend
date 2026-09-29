@@ -1,5 +1,5 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { IsEmail, IsNotEmpty, IsOptional, IsString, Matches } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsEmail, IsNotEmpty, IsOptional, IsString, Matches } from 'class-validator';
 
 export class CreateLeadManualDto {
   @ApiProperty({ example: 'Ravi Kumar' })
@@ -11,6 +11,13 @@ export class CreateLeadManualDto {
   @IsNotEmpty()
   @Matches(/^\+?[0-9]{7,15}$/, { message: 'phone must be a valid phone number' })
   phone!: string;
+
+  @ApiProperty({ required: false, type: [String], example: ['9123456789'], description: 'Other numbers of the same person' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @Matches(/^\+?[0-9]{7,15}$/, { each: true, message: 'each alternate phone must be a valid phone number' })
+  alternatePhones?: string[];
 
   @ApiProperty({ required: false, example: 'ravi.kumar@example.com' })
   @IsOptional()

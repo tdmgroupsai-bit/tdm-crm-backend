@@ -1,6 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsDateString, IsEnum, IsInt, IsNumber, IsOptional, IsString, Max, Min } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsDateString, IsEnum, IsInt, IsNumber, IsOptional, IsString, Matches, Max, Min } from 'class-validator';
 import { BookingStatus, LeadPurpose, LeadTemperature, VisitStatus } from '@prisma/client';
 
 /**
@@ -10,6 +10,18 @@ import { BookingStatus, LeadPurpose, LeadTemperature, VisitStatus } from '@prism
  * All fields optional: callers PATCH only what changed.
  */
 export class UpdateLeadFollowUpDto {
+  @ApiProperty({
+    required: false,
+    type: [String],
+    example: ['9123456789'],
+    description: "Replaces the lead's alternate numbers (the main number stays as it is); [] clears them",
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @Matches(/^\+?[0-9]{7,15}$/, { each: true, message: 'each alternate phone must be a valid phone number' })
+  alternatePhones?: string[];
+
   @ApiProperty({ required: false, example: '2026-09-18T10:30:00.000Z' })
   @IsOptional()
   @IsDateString()

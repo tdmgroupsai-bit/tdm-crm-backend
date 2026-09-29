@@ -24,6 +24,30 @@ export function normalizePhone(raw: string | null | undefined): string | null {
   return digits || null;
 }
 
+/** normalizePhone for a list — blanks dropped, repeats (the same number written two ways) kept once. */
+export function normalizePhones(raws: readonly (string | null | undefined)[]): string[] {
+  return [...new Set(raws.map(normalizePhone).filter((p): p is string => !!p))];
+}
+
+/**
+ * The lead's other numbers ready to save: repeats of `phone` or of each
+ * other dropped, with the normalized copies dedup matches on.
+ */
+export function alternatePhoneFields(phone: string, alternates: readonly string[] = []) {
+  const primary = normalizePhone(phone);
+  const seen = new Set(primary ? [primary] : []);
+  const alternatePhones: string[] = [];
+  const alternatePhonesNormalized: string[] = [];
+  for (const raw of alternates) {
+    const key = normalizePhone(raw);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    alternatePhones.push(raw.trim());
+    alternatePhonesNormalized.push(key);
+  }
+  return { alternatePhones, alternatePhonesNormalized };
+}
+
 export function formatLeadNumber(leadNumber: number): string {
   return `LD-${String(leadNumber).padStart(6, '0')}`;
 }
@@ -57,7 +81,8 @@ export interface ReEnquiryResult {
 
 /**
  * One person = one lead per organization. Every lead-creation path (portal
- * webhooks, manual entry, WhatsApp) checks here first by phone number and,
+ * webhooks, manual entry, WhatsApp, Excel upload) checks here first by
+ * phone number — any of the lead's numbers — and,
  * on a match, records the repeat enquiry on the existing lead instead of
  * saving a duplicate:
  *  - open (New / Assigned / In progress): timeline note + assignee notified
@@ -74,13 +99,20 @@ export class LeadDedupService {
     private readonly allocationService: LeadAllocationService,
   ) {}
 
-  async findExistingByPhone(organizationId: string, phone: string): Promise<Lead | null> {
-    const phoneNormalized = normalizePhone(phone);
-    if (!phoneNormalized) return null;
+  /**
+   * The lead any of these numbers already belongs to — as its main number
+   * or one of its alternates.
+   */
+  async findExistingByPhone(organizationId: string, phones: string | readonly string[]): Promise<Lead | null> {
+    const keys = normalizePhones(typeof phones === 'string' ? [phones] : phones);
+    if (keys.length === 0) return null;
 
     // Oldest first: if duplicates predate this check, the original lead wins.
     return this.prisma.lead.findFirst({
-      where: { organizationId, phoneNormalized },
+      where: {
+        organizationId,
+        OR: [{ phoneNormalized: { in: keys } }, { alternatePhonesNormalized: { hasSome: keys } }],
+      },
       orderBy: { createdAt: 'asc' },
     });
   }
