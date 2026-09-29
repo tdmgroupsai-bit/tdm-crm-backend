@@ -37,7 +37,7 @@ export class TasksService {
         taskType: dto.taskType,
         priority: dto.priority ?? TaskPriority.NORMAL,
         dueAt: dto.dueAt ? new Date(dto.dueAt) : null,
-        leadId: dto.leadId,
+        leadId: dto.leadId || null,
       },
       include: TASK_INCLUDE,
     });
@@ -133,7 +133,7 @@ export class TasksService {
         description: dto.description,
         taskType: dto.taskType,
         priority: dto.priority,
-        leadId: dto.leadId,
+        leadId: dto.leadId === '' ? null : dto.leadId,
         userId: isReassignment ? nextAssigneeId : undefined,
         dueAt: dto.dueAt !== undefined ? nextDueAt : undefined,
       },
