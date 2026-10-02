@@ -24,9 +24,20 @@ import { CreateLeadManualDto } from '../dto/create-lead-manual.dto';
 import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
 import { UpdateLeadFollowUpDto } from '../dto/update-lead-followup.dto';
+import { UpdateLeadDetailsDto } from '../dto/update-lead-details.dto';
 import { allocationPoolFor, LeadAllocationService } from './lead-allocation.service';
 import { alternatePhoneFields, formatLeadNumber, formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
-import { LeadNotificationsService } from './lead-notifications.service';
+import { LeadChangeActor, LeadFieldChange, LeadNotificationsService } from './lead-notifications.service';
+
+/**
+ * Leads someone keyed in by hand or brought in from an Excel sheet — the
+ * ones a Manager may edit and delete. Leads from before intake channels were
+ * tracked count when their source is MANUAL.
+ */
+export function isManuallyAddedLead(lead: Pick<Lead, 'intakeChannel' | 'source'>): boolean {
+  if (lead.intakeChannel === null) return lead.source === LeadSource.MANUAL;
+  return lead.intakeChannel === LeadIntakeChannel.MANUAL || lead.intakeChannel === LeadIntakeChannel.BULK_UPLOAD;
+}
 
 // Who provided an Excel-uploaded lead — shown on the lead list and detail page.
 const IMPORT_BATCH_SUMMARY = {
@@ -355,21 +366,170 @@ export class LeadsService {
   }
 
   /**
-   * Permanently deletes a lead — Admins/Super Admins only, whatever its
-   * status and whoever it's assigned to. Its activity log and check-out
-   * report entries cascade with it and its WhatsApp chat is deleted
-   * alongside it; tasks and employee activities that pointed at it are kept,
-   * just unlinked (their leadId is SET NULL by the foreign key).
+   * The lead, if the actor may edit or delete its record: Admins/Super
+   * Admins any lead in the org; a Manager only leads that were added by
+   * hand or from an Excel sheet (portal/WhatsApp leads stay the Admin's)
+   * and that sit in their own team. Everyone else, never.
    */
-  async remove(actor: AuthenticatedUser, leadId: string): Promise<{ message: string; id: string }> {
-    if (!([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role)) {
-      throw new ForbiddenException('Only Admins or Super Admins can delete leads');
+  private async findManageableLead(actor: AuthenticatedUser, leadId: string, action: 'edit' | 'delete') {
+    const isPrivileged = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
+    if (!isPrivileged && actor.role !== UserRole.MANAGER) {
+      throw new ForbiddenException(`Only Managers, Admins, or Super Admins can ${action} leads`);
     }
 
-    const lead = await this.prisma.lead.findUnique({ where: { id: leadId } });
-    if (!lead || lead.organizationId !== actor.organizationId) {
+    const lead = await this.prisma.lead.findFirst({
+      where: {
+        id: leadId,
+        organizationId: actor.organizationId,
+        ...(isPrivileged ? {} : managerLeadScope(actor.userId)),
+      },
+      include: {
+        assignedTo: { select: { firstName: true, lastName: true, managerId: true } },
+        project: { select: { id: true, name: true } },
+      },
+    });
+    if (!lead) {
       throw new NotFoundException('Lead not found');
     }
+
+    if (!isPrivileged && !isManuallyAddedLead(lead)) {
+      throw new ForbiddenException(
+        `Managers can only ${action} leads that were added manually or uploaded from Excel — ask an Admin to ${action} this one`,
+      );
+    }
+
+    return lead;
+  }
+
+  private async actorSummary(actor: AuthenticatedUser): Promise<LeadChangeActor> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: actor.userId },
+      select: { firstName: true, lastName: true },
+    });
+    return { id: actor.userId, role: actor.role, name: user ? `${user.firstName} ${user.lastName}` : actor.email };
+  }
+
+  /**
+   * Edits a lead's own details — name, numbers, email, project, interest,
+   * budget, referral. Admins can edit any lead; Managers the manually added
+   * and Excel-uploaded leads in their team (see findManageableLead). The
+   * change is logged on the lead's timeline and the Admins are notified
+   * with exactly what changed.
+   */
+  async updateDetails(actor: AuthenticatedUser, leadId: string, dto: UpdateLeadDetailsDto) {
+    const lead = await this.findManageableLead(actor, leadId, 'edit');
+
+    let project: { id: string; name: string } | null | undefined;
+    if (dto.projectId !== undefined) {
+      project = dto.projectId
+        ? await this.prisma.project.findFirst({
+            where: { id: dto.projectId, organizationId: actor.organizationId },
+            select: { id: true, name: true },
+          })
+        : null;
+      if (dto.projectId && !project) {
+        throw new BadRequestException('projectId does not reference a project in your organization');
+      }
+    }
+
+    const budgetMin = dto.budgetMin !== undefined ? dto.budgetMin : lead.budgetMin?.toNumber() ?? null;
+    const budgetMax = dto.budgetMax !== undefined ? dto.budgetMax : lead.budgetMax?.toNumber() ?? null;
+    if (budgetMin != null && budgetMax != null && budgetMin > budgetMax) {
+      throw new BadRequestException('budgetMin cannot be more than budgetMax');
+    }
+
+    const phone = dto.phone ?? lead.phone;
+    const alternates = dto.alternatePhones ?? lead.alternatePhones;
+    const phonesChanged = dto.phone !== undefined || dto.alternatePhones !== undefined;
+    if (phonesChanged) {
+      const owner = await this.dedupService.findExistingByPhone(actor.organizationId, [phone, ...alternates], lead.id);
+      if (owner) {
+        throw new ConflictException(
+          `That number already belongs to another lead: ${owner.fullName} (${formatLeadNumber(owner.leadNumber)})`,
+        );
+      }
+    }
+
+    const data: Prisma.LeadUpdateInput = {
+      fullName: dto.fullName?.trim(),
+      ...(phonesChanged
+        ? { phone, phoneNormalized: normalizePhone(phone), ...alternatePhoneFields(phone, alternates) }
+        : {}),
+      email: dto.email,
+      ...(dto.projectId !== undefined
+        ? { project: dto.projectId ? { connect: { id: dto.projectId } } : { disconnect: true } }
+        : {}),
+      propertyInterest: dto.propertyInterest,
+      unitType: dto.unitType,
+      city: dto.city,
+      budgetMin: dto.budgetMin,
+      budgetMax: dto.budgetMax,
+      referredByName: dto.referredByName,
+      referredByEmail: dto.referredByEmail,
+      referredByPhone: dto.referredByPhone,
+    };
+
+    const show = (v: unknown) => (v === null || v === undefined || v === '' ? '—' : String(v));
+    const showList = (v: readonly string[]) => (v.length ? v.join(', ') : '—');
+    const changes: LeadFieldChange[] = [];
+    const track = (label: string, from: unknown, to: unknown) => {
+      if (to !== undefined && show(from) !== show(to)) changes.push({ label, from: show(from), to: show(to) });
+    };
+    track('Name', lead.fullName, dto.fullName?.trim());
+    track('Phone', lead.phone, dto.phone);
+    if (dto.alternatePhones !== undefined) {
+      const next = alternatePhoneFields(phone, alternates).alternatePhones;
+      if (showList(lead.alternatePhones) !== showList(next)) {
+        changes.push({ label: 'Other numbers', from: showList(lead.alternatePhones), to: showList(next) });
+      }
+    }
+    track('Email', lead.email, dto.email);
+    if (project !== undefined) track('Project', lead.project?.name, project?.name ?? null);
+    track('Property interest', lead.propertyInterest, dto.propertyInterest);
+    track('Unit type', lead.unitType, dto.unitType);
+    track('City', lead.city, dto.city);
+    track('Budget min', lead.budgetMin?.toNumber(), dto.budgetMin);
+    track('Budget max', lead.budgetMax?.toNumber(), dto.budgetMax);
+    track('Referred by', lead.referredByName, dto.referredByName);
+    track('Referrer email', lead.referredByEmail, dto.referredByEmail);
+    track('Referrer phone', lead.referredByPhone, dto.referredByPhone);
+
+    if (changes.length === 0) {
+      return this.findOne(actor, lead.id);
+    }
+
+    const updated = await this.prisma.lead.update({ where: { id: lead.id }, data });
+
+    await this.prisma.leadActivityLog.create({
+      data: {
+        leadId: lead.id,
+        type: LeadActivityType.DETAILS_UPDATED,
+        description: `Details edited by ${actor.email} — ${changes.map((c) => `${c.label}: ${c.from} → ${c.to}`).join('; ')}`,
+        performedById: actor.userId,
+        metadata: { changes: changes.map((c) => ({ ...c })) },
+      },
+    });
+
+    await this.leadNotifications.notifyDetailsUpdated(
+      { ...updated, assignedTo: lead.assignedTo },
+      await this.actorSummary(actor),
+      changes,
+    );
+
+    return this.findOne(actor, lead.id);
+  }
+
+  /**
+   * Permanently deletes a lead. Admins/Super Admins can delete any lead,
+   * whatever its status and whoever it's assigned to; Managers the manually
+   * added and Excel-uploaded leads in their team (see findManageableLead).
+   * Its activity log and check-out report entries cascade with it and its
+   * WhatsApp chat is deleted alongside it; tasks and employee activities that
+   * pointed at it are kept, just unlinked (their leadId is SET NULL by the
+   * foreign key). The Admins are notified with a snapshot of what was removed.
+   */
+  async remove(actor: AuthenticatedUser, leadId: string): Promise<{ message: string; id: string }> {
+    const lead = await this.findManageableLead(actor, leadId, 'delete');
 
     // whatsapp_messages.leadId is ON DELETE RESTRICT, so the chat has to go
     // first or the lead delete fails on the foreign key.
@@ -378,11 +538,28 @@ export class LeadsService {
       this.prisma.lead.delete({ where: { id: leadId } }),
     ]);
 
-    // The lead's own activity log is deleted with it, so this is the only
-    // remaining record of who removed it.
+    // The lead's own activity log is deleted with it, so this log line and
+    // the notifications below are the remaining record of who removed it.
     this.logger.log(
       `Lead ${lead.id} (#${lead.leadNumber} ${lead.fullName}, ${lead.phone}, status ${lead.status}, ` +
         `assigned to ${lead.assignedToId ?? 'nobody'}) permanently deleted by ${actor.email}`,
+    );
+
+    await this.leadNotifications.notifyDeleted(
+      {
+        organizationId: lead.organizationId,
+        leadNumber: lead.leadNumber,
+        fullName: lead.fullName,
+        phone: lead.phone,
+        email: lead.email,
+        source: formatSourceLabel(lead.source),
+        status: lead.status,
+        projectName: lead.project?.name ?? null,
+        assignedToId: lead.assignedToId,
+        assigneeName: lead.assignedTo ? `${lead.assignedTo.firstName} ${lead.assignedTo.lastName}` : null,
+        assigneeManagerId: lead.assignedTo?.managerId ?? null,
+      },
+      await this.actorSummary(actor),
     );
 
     return { message: 'Lead deleted', id: lead.id };
@@ -451,6 +628,8 @@ export class LeadsService {
         status: newStatus,
         progressStage: newStatus === LeadStatus.IN_PROGRESS ? progressStage : null,
         progressStageNote: newStatus === LeadStatus.IN_PROGRESS ? progressStageNote ?? null : null,
+        // Monthly conversion targets count a sale in the month it closed.
+        ...(isSameStatus ? {} : { convertedAt: newStatus === LeadStatus.CONVERTED ? new Date() : null }),
       },
     });
 

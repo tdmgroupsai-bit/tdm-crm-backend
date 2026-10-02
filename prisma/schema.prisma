@@ -115,6 +115,8 @@ enum LeadActivityType {
   // The same person (matched by phone number) enquired again — logged on
   // their existing lead instead of creating a duplicate.
   RE_ENQUIRED
+  // The lead's own details (name, phone, email, project…) were edited.
+  DETAILS_UPDATED
 }
 
 // Free-text "what stage is this in-progress lead at" — set when a lead is
@@ -208,6 +210,10 @@ enum NotificationType {
   LEAD_CAPTURED
   // A lead was allocated to this user — auto, manual (re)assignment, or a lost-lead reshuffle.
   LEAD_ASSIGNED
+  // A lead's details were edited — sent to the org's Admins (and the lead's assignee).
+  LEAD_UPDATED
+  // A lead was deleted — sent to the org's Admins (and its assignee) with a snapshot of what was removed.
+  LEAD_DELETED
 }
 
 enum UserAuditAction {
@@ -438,6 +444,9 @@ model User {
   // "new" dot on the Leads nav item.
   leadsSeenAt DateTime @default(now())
 
+  // Browsers/devices this user turned push notifications on for.
+  pushSubscriptions PushSubscription[]
+
   isDeleted Boolean   @default(false)
   deletedAt DateTime?
 
@@ -644,6 +653,11 @@ model Lead {
 
   status LeadStatus @default(NEW)
 
+  // When the lead was last moved to CONVERTED (null while it isn't) — what
+  // monthly conversion targets count against, so later edits to a converted
+  // lead (which bump updatedAt) don't move its sale into another month.
+  convertedAt DateTime?
+
   assignedToId String?
   assignedTo   User?     @relation("LeadAssignee", fields: [assignedToId], references: [id])
   assignedAt   DateTime?
@@ -707,6 +721,7 @@ model Lead {
   @@index([projectId, status])
   @@index([organizationId, nextFollowUpAt])
   @@index([importBatchId])
+  @@index([assignedToId, convertedAt])
   @@map("leads")
 }
 
@@ -1263,10 +1278,36 @@ model Notification {
 
   isRead Boolean @default(false)
 
+  // When the push dispatcher picked this notification up (sent to the user's
+  // subscribed devices, or skipped as stale). Null = not dispatched yet.
+  pushedAt DateTime?
+
   createdAt DateTime @default(now())
 
   @@index([userId, isRead, createdAt])
+  @@index([pushedAt, createdAt])
   @@index([taskId])
   @@index([leadId])
   @@map("notifications")
+}
+
+// One browser/device a user turned push notifications on for (Web Push API).
+// `endpoint` is the push-service URL the browser handed out; p256dh/auth are
+// the keys payloads are encrypted with. Removed when the user turns push off
+// or logs out on that device, or when the push service reports it gone.
+model PushSubscription {
+  id     String @id @default(uuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  endpoint  String  @unique
+  p256dh    String
+  auth      String
+  userAgent String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@map("push_subscriptions")
 }

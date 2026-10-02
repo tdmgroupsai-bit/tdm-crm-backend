@@ -101,9 +101,14 @@ export class LeadDedupService {
 
   /**
    * The lead any of these numbers already belongs to — as its main number
-   * or one of its alternates.
+   * or one of its alternates. `excludeLeadId` skips that lead (when
+   * checking an edit of its own numbers).
    */
-  async findExistingByPhone(organizationId: string, phones: string | readonly string[]): Promise<Lead | null> {
+  async findExistingByPhone(
+    organizationId: string,
+    phones: string | readonly string[],
+    excludeLeadId?: string,
+  ): Promise<Lead | null> {
     const keys = normalizePhones(typeof phones === 'string' ? [phones] : phones);
     if (keys.length === 0) return null;
 
@@ -111,6 +116,7 @@ export class LeadDedupService {
     return this.prisma.lead.findFirst({
       where: {
         organizationId,
+        ...(excludeLeadId ? { id: { not: excludeLeadId } } : {}),
         OR: [{ phoneNormalized: { in: keys } }, { alternatePhonesNormalized: { hasSome: keys } }],
       },
       orderBy: { createdAt: 'asc' },

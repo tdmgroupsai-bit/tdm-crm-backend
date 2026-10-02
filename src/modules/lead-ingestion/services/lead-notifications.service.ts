@@ -31,8 +31,47 @@ export interface BulkUploadSummary {
   allocation: BulkAllocationRow[];
 }
 
+/** Who edited or deleted a lead, for the notification text. */
+export interface LeadChangeActor {
+  id: string;
+  name: string;
+  role: UserRole;
+}
+
+/** One edited field: "Phone: 98123 45678 → 98123 00000". */
+export interface LeadFieldChange {
+  label: string;
+  from: string;
+  to: string;
+}
+
+/** What a deleted lead held — the lead row itself is gone by the time this is sent. */
+export interface DeletedLeadSnapshot {
+  organizationId: string;
+  leadNumber: number;
+  fullName: string;
+  phone: string;
+  email: string | null;
+  source: string;
+  status: string;
+  projectName: string | null;
+  assignedToId: string | null;
+  assigneeName: string | null;
+  assigneeManagerId: string | null;
+}
+
 function plural(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? '' : 's'}`;
+}
+
+function roleLabel(role: UserRole): string {
+  if (role === UserRole.SUPER_ADMIN) return 'Super Admin';
+  return role.charAt(0) + role.slice(1).toLowerCase();
+}
+
+/** Keeps a long change list readable in the bell and in a device notification. */
+function truncate(text: string, max = 600): string {
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
 
 /**
@@ -45,6 +84,9 @@ function plural(count: number, noun: string): string {
  *    on capture, a manual (re)assignment, or a lost-lead reshuffle
  *  - an Excel upload sends one summary per person instead of one per lead
  *    (see notifyBulkUpload)
+ *  - LEAD_UPDATED / LEAD_DELETED: the org's Admins (plus the lead's assignee
+ *    and their Manager) when someone edits or deletes a lead, with what
+ *    changed or what was removed
  *
  * Best-effort on purpose: the lead is already saved when these run, so a
  * failure is logged, not thrown — a portal webhook must not 500 (and be
@@ -125,6 +167,96 @@ export class LeadNotificationsService {
     } catch (error) {
       this.logger.warn(`Could not send lead-assigned notification for lead ${lead.id}: ${error}`);
     }
+  }
+
+  /**
+   * A lead's details were edited: the org's Admins hear exactly what
+   * changed, as do the lead's assignee and their Manager — whoever made the
+   * edit is left out.
+   */
+  async notifyDetailsUpdated(
+    lead: Lead & { assignedTo?: { managerId: string | null } | null },
+    actor: LeadChangeActor,
+    changes: LeadFieldChange[],
+  ): Promise<void> {
+    if (changes.length === 0) return;
+    try {
+      const recipients = await this.oversightRecipients(lead.organizationId, actor.id, [
+        lead.assignedToId,
+        lead.assignedTo?.managerId,
+      ]);
+      if (recipients.length === 0) return;
+
+      const summary = changes.map((c) => `${c.label}: ${c.from} → ${c.to}`).join('; ');
+      await this.prisma.notification.createMany({
+        data: recipients.map((userId) => ({
+          organizationId: lead.organizationId,
+          userId,
+          type: NotificationType.LEAD_UPDATED,
+          title: `Lead edited by ${roleLabel(actor.role)} ${actor.name}: ${lead.fullName}`,
+          message: truncate(`${formatLeadNumber(lead.leadNumber)} — ${summary}.`),
+          leadId: lead.id,
+        })),
+      });
+    } catch (error) {
+      this.logger.warn(`Could not send lead-updated notifications for lead ${lead.id}: ${error}`);
+    }
+  }
+
+  /**
+   * A lead was deleted: the org's Admins (plus its assignee and their
+   * Manager) get a snapshot of what was removed, since the lead itself —
+   * and its timeline — no longer exist to look at.
+   */
+  async notifyDeleted(snapshot: DeletedLeadSnapshot, actor: LeadChangeActor): Promise<void> {
+    try {
+      const recipients = await this.oversightRecipients(snapshot.organizationId, actor.id, [
+        snapshot.assignedToId,
+        snapshot.assigneeManagerId,
+      ]);
+      if (recipients.length === 0) return;
+
+      const details = [
+        `Phone ${snapshot.phone}`,
+        snapshot.email && `email ${snapshot.email}`,
+        `source ${snapshot.source}`,
+        snapshot.projectName && `project ${snapshot.projectName}`,
+        `status ${snapshot.status}`,
+        `assigned to ${snapshot.assigneeName ?? 'no one'}`,
+      ].filter(Boolean);
+
+      await this.prisma.notification.createMany({
+        data: recipients.map((userId) => ({
+          organizationId: snapshot.organizationId,
+          userId,
+          type: NotificationType.LEAD_DELETED,
+          title: `Lead deleted by ${roleLabel(actor.role)} ${actor.name}: ${snapshot.fullName}`,
+          message: truncate(`${formatLeadNumber(snapshot.leadNumber)} — ${details.join(', ')}.`),
+        })),
+      });
+    } catch (error) {
+      this.logger.warn(`Could not send lead-deleted notifications for lead #${snapshot.leadNumber}: ${error}`);
+    }
+  }
+
+  /** Every active Admin in the org plus the given extra users (if still active), minus `excludeId`. */
+  private async oversightRecipients(
+    organizationId: string,
+    excludeId: string,
+    extraIds: (string | null | undefined)[],
+  ): Promise<string[]> {
+    const extras = extraIds.filter((id): id is string => !!id);
+    const users = await this.prisma.user.findMany({
+      where: {
+        organizationId,
+        isActive: true,
+        isDeleted: false,
+        id: { not: excludeId },
+        OR: [{ role: UserRole.ADMIN }, ...(extras.length ? [{ id: { in: extras } }] : [])],
+      },
+      select: { id: true },
+    });
+    return users.map((u) => u.id);
   }
 
   /**

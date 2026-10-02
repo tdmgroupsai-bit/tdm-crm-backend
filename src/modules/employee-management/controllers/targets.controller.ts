@@ -5,7 +5,7 @@ import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { Roles } from '../../../common/decorators/roles.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
-import { TargetsService } from '../services/targets.service';
+import { parseTargetPeriod, TargetsService } from '../services/targets.service';
 import { SetTargetDto } from '../dto/set-target.dto';
 
 @ApiTags('targets')
@@ -16,8 +16,10 @@ export class TargetsController {
   constructor(private readonly targetsService: TargetsService) {}
 
   @Put()
-  @Roles(UserRole.MANAGER)
-  @ApiOperation({ summary: 'Set (or update) a monthly target for a direct team member' })
+  @Roles(UserRole.MANAGER, UserRole.ADMIN, UserRole.SUPER_ADMIN)
+  @ApiOperation({
+    summary: "Set (or update) an employee's monthly target — a Manager for their direct reports, an Admin for any Manager or executive",
+  })
   setTarget(@CurrentUser() actor: AuthenticatedUser, @Body() dto: SetTargetDto) {
     return this.targetsService.setTarget(actor, dto);
   }
@@ -27,15 +29,19 @@ export class TargetsController {
   @ApiQuery({ name: 'month', required: false, example: 9 })
   @ApiOperation({ summary: "Caller's own target vs actual for a given month (defaults to current month)" })
   getMine(@CurrentUser() actor: AuthenticatedUser, @Query('year') year?: string, @Query('month') month?: string) {
-    return this.targetsService.getMyProgress(actor, year ? Number(year) : undefined, month ? Number(month) : undefined);
+    const period = parseTargetPeriod(year, month);
+    return this.targetsService.getMyProgress(actor, period.year, period.month);
   }
 
   @Get('team')
-  @Roles(UserRole.MANAGER)
+  @Roles(UserRole.MANAGER, UserRole.ADMIN, UserRole.SUPER_ADMIN)
   @ApiQuery({ name: 'year', required: false, example: 2026 })
   @ApiQuery({ name: 'month', required: false, example: 9 })
-  @ApiOperation({ summary: "Manager's rollup of their team's target vs actual for a given month" })
+  @ApiOperation({
+    summary: "Target vs actual for a month — a Manager's direct reports, or every Manager and executive for an Admin",
+  })
   getTeam(@CurrentUser() actor: AuthenticatedUser, @Query('year') year?: string, @Query('month') month?: string) {
-    return this.targetsService.getTeamProgress(actor, year ? Number(year) : undefined, month ? Number(month) : undefined);
+    const period = parseTargetPeriod(year, month);
+    return this.targetsService.getTeamProgress(actor, period.year, period.month);
   }
 }

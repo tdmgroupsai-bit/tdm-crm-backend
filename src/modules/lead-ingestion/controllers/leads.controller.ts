@@ -38,6 +38,7 @@ import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
 import { UpdateLeadFollowUpDto } from '../dto/update-lead-followup.dto';
 import { ShuffleLostLeadsDto } from '../dto/shuffle-lost-leads.dto';
 import { DeleteLeadDto } from '../dto/delete-lead.dto';
+import { UpdateLeadDetailsDto } from '../dto/update-lead-details.dto';
 
 // Maps each external portal source to the env var holding its shared webhook secret.
 const PORTAL_SECRET_ENV_KEY: Partial<Record<LeadSource, string>> = {
@@ -267,12 +268,29 @@ export class LeadsController {
     return this.leadsService.findOne(actor, id);
   }
 
+  // Declared after `PATCH seen` so "seen" isn't captured as a lead id.
+  @Patch(':id')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary: "Edit a lead's details — name, numbers, email, project, interest, budget, referral",
+    description:
+      'Admins/Super Admins can edit any lead; Managers the manually added and Excel-uploaded leads in their own team. ' +
+      'The org\'s Admins are notified of exactly what changed.',
+  })
+  updateDetails(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: UpdateLeadDetailsDto) {
+    return this.leadsService.updateDetails(actor, id, dto);
+  }
+
   @Delete(':id')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('access-token')
   @ApiOperation({
-    summary: 'Permanently delete a lead, whatever its status or assignee (Admin/Super Admin only)',
-    description: 'The body must carry `confirmation: "delete"` — the typed confirmation from the second dialog step.',
+    summary: 'Permanently delete a lead',
+    description:
+      'Admins/Super Admins can delete any lead, whatever its status or assignee; Managers the manually added and ' +
+      'Excel-uploaded leads in their own team. The org\'s Admins are notified with a snapshot of the deleted lead. ' +
+      'The body must carry `confirmation: "delete"` — the typed confirmation from the second dialog step.',
   })
   remove(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() _dto: DeleteLeadDto) {
     return this.leadsService.remove(actor, id);
