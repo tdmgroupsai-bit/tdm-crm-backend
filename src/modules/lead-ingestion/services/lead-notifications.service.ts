@@ -45,6 +45,29 @@ export interface LeadFieldChange {
   to: string;
 }
 
+/** Several leads handed to one person in a single action (bulk assign). */
+export interface BulkAssignmentSummary {
+  organizationId: string;
+  assigneeId: string;
+  count: number;
+  hotCount: number;
+  /** e.g. "assigned by a@b.com". */
+  how: string;
+  actorId: string;
+}
+
+/** Several leads deleted in one action — a selection, or every lead from one uploaded sheet. */
+export interface BulkDeletionSummary {
+  organizationId: string;
+  count: number;
+  /** e.g. "from the sheet leads-sept.xlsx" — empty for a plain selection. */
+  context: string | null;
+  /** A few of the deleted leads' names, for the message. */
+  sampleNames: string[];
+  /** Whoever held the deleted leads, and their Managers — they hear about it too. */
+  affectedUserIds: (string | null | undefined)[];
+}
+
 /** What a deleted lead held — the lead row itself is gone by the time this is sent. */
 export interface DeletedLeadSnapshot {
   organizationId: string;
@@ -236,6 +259,51 @@ export class LeadNotificationsService {
       });
     } catch (error) {
       this.logger.warn(`Could not send lead-deleted notifications for lead #${snapshot.leadNumber}: ${error}`);
+    }
+  }
+
+  /** One notification for a whole bulk (re)assignment, rather than one per lead. */
+  async notifyBulkAssigned({ organizationId, assigneeId, count, hotCount, how, actorId }: BulkAssignmentSummary): Promise<void> {
+    if (count === 0 || assigneeId === actorId) return;
+    try {
+      await this.prisma.notification.create({
+        data: {
+          organizationId,
+          userId: assigneeId,
+          type: NotificationType.LEAD_ASSIGNED,
+          title: `${plural(count, 'lead')} assigned to you`,
+          message: `${hotCount > 0 ? `${hotCount} of them ${hotCount === 1 ? 'is a hot lead' : 'are hot leads'} from a platform — ` : ''}${how}.`,
+        },
+      });
+    } catch (error) {
+      this.logger.warn(`Could not send bulk-assigned notification to ${assigneeId}: ${error}`);
+    }
+  }
+
+  /**
+   * One summary per person when several leads are deleted at once: the
+   * org's Admins plus whoever held the leads and their Managers — the
+   * person who deleted them is left out.
+   */
+  async notifyBulkDeleted(summary: BulkDeletionSummary, actor: LeadChangeActor): Promise<void> {
+    if (summary.count === 0) return;
+    try {
+      const recipients = await this.oversightRecipients(summary.organizationId, actor.id, summary.affectedUserIds);
+      if (recipients.length === 0) return;
+
+      const more = summary.count - summary.sampleNames.length;
+      const names = `${summary.sampleNames.join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
+      await this.prisma.notification.createMany({
+        data: recipients.map((userId) => ({
+          organizationId: summary.organizationId,
+          userId,
+          type: NotificationType.LEAD_DELETED,
+          title: `${plural(summary.count, 'lead')} deleted by ${roleLabel(actor.role)} ${actor.name}`,
+          message: truncate(`${summary.context ? `${summary.context[0].toUpperCase()}${summary.context.slice(1)}: ` : ''}${names}.`),
+        })),
+      });
+    } catch (error) {
+      this.logger.warn(`Could not send bulk lead-deleted notifications: ${error}`);
     }
   }
 

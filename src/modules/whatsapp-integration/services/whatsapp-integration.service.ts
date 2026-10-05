@@ -26,9 +26,11 @@ export class WhatsAppIntegrationService {
   }
 
   private toResponse(integration: WhatsAppIntegration, includeVerifyToken = false) {
-    const { accessTokenEncrypted, verifyToken, webhookSlug, ...rest } = integration;
+    const { accessTokenEncrypted, appSecretEncrypted, verifyToken, webhookSlug, ...rest } = integration;
     return {
       ...rest,
+      // Whether webhook signatures can be checked — never the secret itself.
+      hasAppSecret: !!appSecretEncrypted || !!this.config.get<string>('META_APP_SECRET'),
       webhookUrl: this.buildWebhookUrl(webhookSlug),
       ...(includeVerifyToken ? { verifyToken } : {}),
     };
@@ -86,6 +88,7 @@ export class WhatsAppIntegrationService {
         businessName: dto.businessName ?? verifiedName,
         businessManagerId: dto.businessManagerId,
         accessTokenEncrypted: this.encryption.encrypt(dto.accessToken),
+        appSecretEncrypted: dto.appSecret ? this.encryption.encrypt(dto.appSecret) : null,
         webhookSlug: crypto.randomBytes(24).toString('hex'),
         verifyToken: crypto.randomBytes(32).toString('hex'),
         status: WhatsAppIntegrationStatus.PENDING,
@@ -140,13 +143,20 @@ export class WhatsAppIntegrationService {
     let metaDisplayPhoneNumber: string | undefined;
     let metaVerifiedName: string | undefined;
 
-    if (dto.accessToken) {
+    // New IDs (e.g. a number was added to the WABA after connecting) or a
+    // new token are re-validated live as a set — whichever parts weren't
+    // given keep their saved values.
+    const idsChanged =
+      (!!dto.wabaId && dto.wabaId !== integration.wabaId) ||
+      (!!dto.phoneNumberId && dto.phoneNumberId !== integration.phoneNumberId);
+
+    if (dto.accessToken || idsChanged) {
       const validated = await this.validateWithMeta(
-        integration.wabaId,
-        integration.phoneNumberId,
-        dto.accessToken,
+        dto.wabaId ?? integration.wabaId,
+        dto.phoneNumberId ?? integration.phoneNumberId,
+        dto.accessToken ?? this.encryption.decrypt(integration.accessTokenEncrypted),
       );
-      accessTokenEncrypted = this.encryption.encrypt(dto.accessToken);
+      if (dto.accessToken) accessTokenEncrypted = this.encryption.encrypt(dto.accessToken);
       metaDisplayPhoneNumber = validated.displayPhoneNumber;
       metaVerifiedName = validated.verifiedName;
     }
@@ -155,6 +165,8 @@ export class WhatsAppIntegrationService {
       where: { organizationId },
       data: {
         ...(accessTokenEncrypted ? { accessTokenEncrypted, lastError: null } : {}),
+        ...(idsChanged ? { wabaId: dto.wabaId ?? undefined, phoneNumberId: dto.phoneNumberId ?? undefined } : {}),
+        ...(dto.appSecret ? { appSecretEncrypted: this.encryption.encrypt(dto.appSecret) } : {}),
         displayPhoneNumber: dto.displayPhoneNumber ?? metaDisplayPhoneNumber ?? undefined,
         businessName: dto.businessName ?? metaVerifiedName ?? undefined,
         businessManagerId: dto.businessManagerId,

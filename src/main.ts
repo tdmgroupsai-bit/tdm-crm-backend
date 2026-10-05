@@ -16,6 +16,9 @@ async function bootstrap() {
     : [];
 
   const app = await NestFactory.create(AppModule, {
+    // Keeps the exact request bytes on req.rawBody — the WhatsApp webhook
+    // verifies Meta's X-Hub-Signature-256 HMAC against them.
+    rawBody: true,
     cors: {
       origin: corsOrigins,
       methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'],

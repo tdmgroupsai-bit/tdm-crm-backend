@@ -1,14 +1,50 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { Lead, UserRole, WhatsAppIntegrationStatus, WhatsAppMessageDirection, WhatsAppMessageStatus } from '@prisma/client';
+import {
+  Lead,
+  Prisma,
+  UserRole,
+  WhatsAppIntegration,
+  WhatsAppIntegrationStatus,
+  WhatsAppMessageDirection,
+  WhatsAppMessageStatus,
+} from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { EncryptionService } from '../../../common/crypto/encryption.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { leadVisibilityWhere } from '../../../common/utils/lead-scope.util';
 import { MetaApiError, MetaWhatsAppClientService } from './meta-whatsapp-client.service';
+import { WhatsAppMediaStorageService } from './whatsapp-media-storage.service';
 
 const SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
 // Meta's re-engagement error for messages sent outside the 24h window.
 const OUTSIDE_WINDOW_META_CODE = 131047;
+
+// Columns safe to hand to the browser — rawPayload (Meta's full message
+// object) stays server-side; the debug console reads it from the event log.
+const MESSAGE_SELECT = {
+  id: true,
+  organizationId: true,
+  integrationId: true,
+  leadId: true,
+  waMessageId: true,
+  direction: true,
+  fromPhone: true,
+  toPhone: true,
+  messageType: true,
+  textBody: true,
+  mediaId: true,
+  mediaMimeType: true,
+  mediaFileName: true,
+  mediaSize: true,
+  mediaError: true,
+  mediaStorageKey: true,
+  status: true,
+  errorCode: true,
+  errorMessage: true,
+  sentByUserId: true,
+  waTimestamp: true,
+  createdAt: true,
+} satisfies Prisma.WhatsAppMessageSelect;
 
 @Injectable()
 export class WhatsAppMessagingService {
@@ -16,29 +52,29 @@ export class WhatsAppMessagingService {
     private readonly prisma: PrismaService,
     private readonly encryption: EncryptionService,
     private readonly metaClient: MetaWhatsAppClientService,
+    private readonly mediaStorage: WhatsAppMediaStorageService,
   ) {}
 
   /**
    * Feeds the WhatsApp Inbox screen: every lead with a WhatsApp conversation
    * the caller can see — WHATSAPP-sourced leads plus leads from other
    * channels who later messaged in (matched by phone number) — each with
-   * its most recent message for a preview snippet.
+   * its most recent message for a preview snippet and the caller's unread
+   * count.
    * Scoping mirrors LeadsService.findAll exactly — individual contributors
    * (Agent/Presales/Postsales) see only their own assigned leads, Managers
    * their own and their team's, Admin/Super Admin the whole organization's.
    */
   async listInbox(actor: AuthenticatedUser) {
     const leads = await this.prisma.lead.findMany({
-      where: {
-        organizationId: actor.organizationId,
-        whatsappMessages: { some: {} },
-        ...leadVisibilityWhere(actor),
-      },
+      where: this.inboxWhere(actor),
       include: {
         assignedTo: { select: { id: true, firstName: true, lastName: true } },
-        whatsappMessages: { orderBy: { createdAt: 'desc' }, take: 1 },
+        whatsappMessages: { orderBy: { createdAt: 'desc' }, take: 1, select: MESSAGE_SELECT },
       },
     });
+
+    const unreadByLead = await this.countUnread(actor.userId, leads.map((l) => l.id));
 
     return leads
       .map((lead) => ({
@@ -48,6 +84,7 @@ export class WhatsAppMessagingService {
         status: lead.status,
         assignedTo: lead.assignedTo,
         lastMessage: lead.whatsappMessages[0] ?? null,
+        unreadCount: unreadByLead.get(lead.id) ?? 0,
       }))
       .sort((a, b) => {
         const aTime = new Date(a.lastMessage?.createdAt ?? 0).getTime();
@@ -56,12 +93,47 @@ export class WhatsAppMessagingService {
       });
   }
 
+  /** The inbox's lead filter — shared with the debug console's pipeline trace. */
+  inboxWhere(actor: AuthenticatedUser): Prisma.LeadWhereInput {
+    return {
+      organizationId: actor.organizationId,
+      whatsappMessages: { some: {} },
+      ...leadVisibilityWhere(actor),
+    };
+  }
+
+  /** Inbound messages newer than the user's last look at each thread. */
+  private async countUnread(userId: string, leadIds: string[]): Promise<Map<string, number>> {
+    if (!leadIds.length) return new Map();
+    const rows = await this.prisma.$queryRaw<{ leadId: string; count: bigint }[]>`
+      SELECT m."leadId", COUNT(*)::bigint AS count
+      FROM whatsapp_messages m
+      LEFT JOIN whatsapp_thread_reads r ON r."leadId" = m."leadId" AND r."userId" = ${userId}
+      WHERE m."leadId" IN (${Prisma.join(leadIds)})
+        AND m.direction = 'INBOUND'
+        AND (r."lastReadAt" IS NULL OR m."createdAt" > r."lastReadAt")
+      GROUP BY m."leadId"`;
+    return new Map(rows.map((r) => [r.leadId, Number(r.count)]));
+  }
+
+  async markRead(actor: AuthenticatedUser, leadId: string) {
+    const lead = await this.getAccessibleLead(actor, leadId);
+    const now = new Date();
+    await this.prisma.whatsAppThreadRead.upsert({
+      where: { userId_leadId: { userId: actor.userId, leadId: lead.id } },
+      create: { userId: actor.userId, leadId: lead.id, lastReadAt: now },
+      update: { lastReadAt: now },
+    });
+    return { leadId: lead.id, lastReadAt: now };
+  }
+
   async listMessages(actor: AuthenticatedUser, leadId: string) {
     const lead = await this.getAccessibleLead(actor, leadId);
 
     const messages = await this.prisma.whatsAppMessage.findMany({
       where: { leadId: lead.id },
       orderBy: { createdAt: 'asc' },
+      select: MESSAGE_SELECT,
     });
 
     const windowOpenUntil = await this.getWindowOpenUntil(lead.id);
@@ -71,6 +143,23 @@ export class WhatsAppMessagingService {
       messages,
       windowOpenUntil,
       withinServiceWindow: !!windowOpenUntil && windowOpenUntil.getTime() > Date.now(),
+    };
+  }
+
+  /** A stored inbound attachment — same access rule as reading the thread. */
+  async openMedia(actor: AuthenticatedUser, leadId: string, messageId: string) {
+    const lead = await this.getAccessibleLead(actor, leadId);
+    const message = await this.prisma.whatsAppMessage.findFirst({ where: { id: messageId, leadId: lead.id } });
+    if (!message?.mediaStorageKey) {
+      throw new NotFoundException(message?.mediaError ?? 'This message has no stored media');
+    }
+    const file = await this.mediaStorage.open(message.mediaStorageKey);
+    if (!file) throw new NotFoundException('The media file is missing from storage');
+
+    return {
+      ...file,
+      mimeType: message.mediaMimeType ?? 'application/octet-stream',
+      fileName: message.mediaFileName ?? `${message.messageType}-${message.id}${message.mediaStorageKey.replace(/^[^.]*/, '')}`,
     };
   }
 
@@ -89,12 +178,7 @@ export class WhatsAppMessagingService {
       throw new BadRequestException('This lead has no WhatsApp conversation to reply to');
     }
 
-    const integration = await this.prisma.whatsAppIntegration.findUnique({
-      where: { organizationId: actor.organizationId },
-    });
-    if (!integration || !integration.isActive || integration.status !== WhatsAppIntegrationStatus.CONNECTED) {
-      throw new BadRequestException('WhatsApp is not connected for your organization');
-    }
+    const integration = await this.getConnectedIntegration(actor.organizationId);
 
     const windowOpenUntil = await this.getWindowOpenUntil(lead.id);
     if (!windowOpenUntil || windowOpenUntil.getTime() <= Date.now()) {
@@ -103,8 +187,85 @@ export class WhatsAppMessagingService {
       );
     }
 
-    const accessToken = this.encryption.decrypt(integration.accessTokenEncrypted);
     const to = lastInbound.fromPhone.replace(/^\+/, '');
+    return this.recordAndSend(actor, lead, integration, to, { messageType: 'text', textBody: text }, (token) =>
+      this.metaClient.sendTextMessage(integration.phoneNumberId, token, to, text),
+    );
+  }
+
+  /**
+   * Approved message templates on the org's WABA. Only templates with no
+   * {{variables}} and no media header can be sent from the chat as-is —
+   * flagged with `sendable`.
+   */
+  async listTemplates(actor: AuthenticatedUser) {
+    const integration = await this.getConnectedIntegration(actor.organizationId);
+    const accessToken = this.encryption.decrypt(integration.accessTokenEncrypted);
+
+    try {
+      const { data } = await this.metaClient.listApprovedTemplates(integration.wabaId, accessToken);
+      return data.map((t) => {
+        const components = (t.components ?? []) as { type?: string; format?: string; text?: string }[];
+        const body = components.find((c) => c.type === 'BODY')?.text ?? '';
+        const needsParams =
+          components.some((c) => (c.text ?? '').includes('{{')) ||
+          components.some((c) => c.type === 'HEADER' && c.format && c.format !== 'TEXT');
+        return { name: t.name, language: t.language, category: t.category ?? null, body, sendable: !needsParams };
+      });
+    } catch (err) {
+      throw new BadRequestException(
+        `Could not load templates from Meta: ${err instanceof MetaApiError ? err.message : 'request failed'}`,
+      );
+    }
+  }
+
+  /** Template messages are the one thing WhatsApp allows outside the 24-hour window. */
+  async sendTemplate(actor: AuthenticatedUser, leadId: string, templateName: string, languageCode: string) {
+    const lead = await this.getAccessibleLead(actor, leadId);
+    const integration = await this.getConnectedIntegration(actor.organizationId);
+
+    const lastInbound = await this.prisma.whatsAppMessage.findFirst({
+      where: { leadId: lead.id, direction: WhatsAppMessageDirection.INBOUND },
+      orderBy: { createdAt: 'desc' },
+      select: { fromPhone: true },
+    });
+    // Without a WhatsApp thread, fall back to the lead's own number — but
+    // only when it carries a country code; WhatsApp needs full E.164.
+    const leadDigits = (lead.phone ?? '').replace(/\D/g, '');
+    const to = lastInbound
+      ? lastInbound.fromPhone.replace(/^\+/, '')
+      : lead.phone?.trim().startsWith('+') && leadDigits.length >= 8
+        ? leadDigits
+        : null;
+    if (!to) {
+      throw new BadRequestException(
+        "This lead's phone number has no country code (e.g. +91…), so it can't be messaged on WhatsApp — edit the lead's phone first",
+      );
+    }
+
+    return this.recordAndSend(
+      actor,
+      lead,
+      integration,
+      to,
+      { messageType: 'template', textBody: `Template: ${templateName} (${languageCode})` },
+      (token) => this.metaClient.sendTemplateMessage(integration.phoneNumberId, token, to, templateName, languageCode),
+    );
+  }
+
+  /**
+   * Logs the outbound message as QUEUED, calls Meta, then records the
+   * outcome — so a failed send is stored with Meta's error, never swallowed.
+   */
+  private async recordAndSend(
+    actor: AuthenticatedUser,
+    lead: Lead,
+    integration: WhatsAppIntegration,
+    to: string,
+    content: { messageType: string; textBody: string },
+    send: (accessToken: string) => Promise<{ messages?: { id: string }[] }>,
+  ) {
+    const accessToken = this.encryption.decrypt(integration.accessTokenEncrypted);
 
     const message = await this.prisma.whatsAppMessage.create({
       data: {
@@ -114,15 +275,16 @@ export class WhatsAppMessagingService {
         direction: WhatsAppMessageDirection.OUTBOUND,
         fromPhone: integration.displayPhoneNumber ?? integration.phoneNumberId,
         toPhone: to,
-        messageType: 'text',
-        textBody: text,
+        messageType: content.messageType,
+        textBody: content.textBody,
+        phoneNumberId: integration.phoneNumberId,
         status: WhatsAppMessageStatus.QUEUED,
         sentByUserId: actor.userId,
       },
     });
 
     try {
-      const result = await this.metaClient.sendTextMessage(integration.phoneNumberId, accessToken, to, text);
+      const result = await send(accessToken);
 
       return await this.prisma.whatsAppMessage.update({
         where: { id: message.id },
@@ -131,6 +293,7 @@ export class WhatsAppMessagingService {
           status: WhatsAppMessageStatus.SENT,
           waTimestamp: new Date(),
         },
+        select: MESSAGE_SELECT,
       });
     } catch (err) {
       const metaErr = err instanceof MetaApiError ? err : null;
@@ -154,8 +317,16 @@ export class WhatsAppMessagingService {
     }
   }
 
+  private async getConnectedIntegration(organizationId: string): Promise<WhatsAppIntegration> {
+    const integration = await this.prisma.whatsAppIntegration.findUnique({ where: { organizationId } });
+    if (!integration || !integration.isActive || integration.status !== WhatsAppIntegrationStatus.CONNECTED) {
+      throw new BadRequestException('WhatsApp is not connected for your organization');
+    }
+    return integration;
+  }
+
   /** Latest inbound message on this lead's thread defines when the 24h free-form window closes. */
-  private async getWindowOpenUntil(leadId: string): Promise<Date | null> {
+  async getWindowOpenUntil(leadId: string): Promise<Date | null> {
     const lastInbound = await this.prisma.whatsAppMessage.findFirst({
       where: { leadId, direction: WhatsAppMessageDirection.INBOUND },
       orderBy: { waTimestamp: 'desc' },

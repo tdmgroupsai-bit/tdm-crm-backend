@@ -6,3 +6,16 @@ export class SendWhatsAppMessageDto {
   @MaxLength(4096)
   text!: string;
 }
+
+export class SendWhatsAppTemplateDto {
+  @IsNotEmpty({ message: 'templateName is required' })
+  @IsString()
+  @MaxLength(512)
+  templateName!: string;
+
+  // Meta's template language code, e.g. "en_US" or "hi".
+  @IsNotEmpty({ message: 'languageCode is required' })
+  @IsString()
+  @MaxLength(15)
+  languageCode!: string;
+}

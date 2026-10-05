@@ -77,16 +77,24 @@ const MAX_TEXT_LENGTH = 2000;
 const BATCH_INCLUDE = {
   uploadedBy: { select: { id: true, firstName: true, lastName: true, role: true } },
   collaborators: { select: { manager: { select: { id: true, firstName: true, lastName: true } } } },
+  _count: { select: { leads: true } },
 } satisfies Prisma.LeadImportBatchInclude;
 
 type BatchWithRelations = Prisma.LeadImportBatchGetPayload<{ include: typeof BATCH_INCLUDE }>;
 
 /**
  * The batch as the API returns it: collaborators flattened to the Managers
- * themselves, and the stored file's disk key swapped for a `hasFile` flag.
+ * themselves, the stored file's disk key swapped for a `hasFile` flag, and
+ * `leadCount` — how many of its leads are still in the CRM (some may have
+ * been deleted since).
  */
-function toBatchResponse({ collaborators, fileStorageKey, ...batch }: BatchWithRelations) {
-  return { ...batch, hasFile: !!fileStorageKey, collaborators: collaborators.map((c) => c.manager) };
+function toBatchResponse({ collaborators, fileStorageKey, _count, ...batch }: BatchWithRelations) {
+  return {
+    ...batch,
+    hasFile: !!fileStorageKey,
+    leadCount: _count.leads,
+    collaborators: collaborators.map((c) => c.manager),
+  };
 }
 
 function uploaderLabel(role: UserRole, name: string): string {

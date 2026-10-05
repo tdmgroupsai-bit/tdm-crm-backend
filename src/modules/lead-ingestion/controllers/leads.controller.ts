@@ -38,6 +38,8 @@ import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
 import { UpdateLeadFollowUpDto } from '../dto/update-lead-followup.dto';
 import { ShuffleLostLeadsDto } from '../dto/shuffle-lost-leads.dto';
 import { DeleteLeadDto } from '../dto/delete-lead.dto';
+import { BulkDeleteLeadsDto } from '../dto/bulk-delete-leads.dto';
+import { BulkAssignLeadsDto } from '../dto/bulk-assign-leads.dto';
 import { UpdateLeadDetailsDto } from '../dto/update-lead-details.dto';
 
 // Maps each external portal source to the env var holding its shared webhook secret.
@@ -137,6 +139,20 @@ export class LeadsController {
     });
   }
 
+  @Delete('imports/:id/leads')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.MANAGER)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary: 'Permanently delete every lead that came from one uploaded Excel sheet',
+    description:
+      'Admins delete all of the sheet’s leads; a Manager the ones in their own team. The upload stays in the ' +
+      'upload history. The body must carry `confirmation: "delete"`.',
+  })
+  removeImportLeads(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() _dto: DeleteLeadDto) {
+    return this.leadsService.removeImportBatchLeads(actor, id);
+  }
+
   @Post('manual')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('access-token')
@@ -193,7 +209,12 @@ export class LeadsController {
   @Patch(':id/assign')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: 'Manually (re)assign a lead to a specific team member' })
+  @ApiOperation({
+    summary: 'Manually (re)assign a lead to someone',
+    description:
+      'Admins can move any lead — hot platform leads included — to any active user in the org. Managers can move ' +
+      'their own and their team’s leads to themselves, their team, or another Manager.',
+  })
   assign(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: AssignLeadDto) {
     return this.leadsService.assign(actor, id, dto.assignedToId);
   }
@@ -223,6 +244,33 @@ export class LeadsController {
   })
   shuffleLostLeads(@CurrentUser() actor: AuthenticatedUser, @Body() dto: ShuffleLostLeadsDto) {
     return this.leadsService.shuffleLostLeads(actor, dto.leadIds);
+  }
+
+  @Post('bulk-assign')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary: 'Assign several leads to one person at once',
+    description:
+      'Same rules as PATCH /leads/:id/assign, checked per lead — any lead that can’t be moved is skipped and listed ' +
+      'in `skipped` with the reason. Admins can move leads to anyone in the org; Managers to themselves, their team, ' +
+      'or another Manager.',
+  })
+  bulkAssign(@CurrentUser() actor: AuthenticatedUser, @Body() dto: BulkAssignLeadsDto) {
+    return this.leadsService.assignMany(actor, dto.leadIds, dto.assignedToId);
+  }
+
+  @Post('bulk-delete')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary: 'Permanently delete several leads at once',
+    description:
+      'Same rules as DELETE /leads/:id — Admins any lead, Managers the manually added and Excel-uploaded leads in ' +
+      'their team; others are skipped. The body must carry `confirmation: "delete"`.',
+  })
+  bulkDelete(@CurrentUser() actor: AuthenticatedUser, @Body() dto: BulkDeleteLeadsDto) {
+    return this.leadsService.removeMany(actor, dto.leadIds);
   }
 
   @Get('team-performance')

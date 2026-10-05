@@ -13,6 +13,14 @@ export class ConnectWhatsAppIntegrationDto {
   @IsString()
   accessToken!: string;
 
+  // The Meta app's App Secret (App Dashboard → App settings → Basic) — used
+  // to verify the X-Hub-Signature-256 header on webhook POSTs. Optional:
+  // falls back to the META_APP_SECRET env var when not given.
+  @IsOptional()
+  @IsString()
+  @Matches(/^[0-9a-f]{32}$/i, { message: 'appSecret must be the 32-character App Secret from your Meta app settings' })
+  appSecret?: string;
+
   // Display-only — the CRM shows this so admins recognize which number is
   // connected. Not sent to Meta; if omitted, we fall back to whatever Meta
   // itself reports for this phone number during validation.

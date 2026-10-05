@@ -1,19 +1,28 @@
-import { Body, Controller, Get, Param, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Res, StreamableFile, UseGuards } from '@nestjs/common';
+import type { Response } from 'express';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import { contentDisposition } from '../../../common/utils/upload.util';
 import { WhatsAppMessagingService } from '../services/whatsapp-messaging.service';
-import { SendWhatsAppMessageDto } from '../dto/send-whatsapp-message.dto';
+import { SendWhatsAppMessageDto, SendWhatsAppTemplateDto } from '../dto/send-whatsapp-message.dto';
 
 // Feeds the WhatsApp Inbox page: every WhatsApp-sourced lead the caller can
 // see (scoped the same way as /leads), each with a last-message preview.
 @UseGuards(JwtAuthGuard)
-@Controller('whatsapp/inbox')
+@Controller('whatsapp')
 export class WhatsAppInboxController {
   constructor(private readonly messagingService: WhatsAppMessagingService) {}
 
-  @Get()
+  @Get('inbox')
   listInbox(@CurrentUser() user: AuthenticatedUser) {
     return this.messagingService.listInbox(user);
+  }
+
+  // Approved templates on the org's WABA — what the chat offers once the
+  // 24-hour window has closed.
+  @Get('templates')
+  listTemplates(@CurrentUser() user: AuthenticatedUser) {
+    return this.messagingService.listTemplates(user);
   }
 }
 
@@ -37,5 +46,36 @@ export class WhatsAppChatController {
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.messagingService.sendMessage(user, leadId, dto.text);
+  }
+
+  @Post('template')
+  sendTemplate(
+    @Param('leadId') leadId: string,
+    @Body() dto: SendWhatsAppTemplateDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.messagingService.sendTemplate(user, leadId, dto.templateName, dto.languageCode);
+  }
+
+  // Clears this thread's unread count for the calling user.
+  @Post('read')
+  markRead(@Param('leadId') leadId: string, @CurrentUser() user: AuthenticatedUser) {
+    return this.messagingService.markRead(user, leadId);
+  }
+
+  @Get('messages/:messageId/media')
+  async media(
+    @Param('leadId') leadId: string,
+    @Param('messageId', new ParseUUIDPipe()) messageId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const file = await this.messagingService.openMedia(user, leadId, messageId);
+    res.set({ 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=3600' });
+    return new StreamableFile(file.stream, {
+      type: file.mimeType,
+      length: file.size,
+      disposition: contentDisposition('inline', file.fileName),
+    });
   }
 }

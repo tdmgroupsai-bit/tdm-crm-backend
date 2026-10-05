@@ -483,7 +483,8 @@ model User {
   targets       Target[]       @relation("TargetEmployee")
   targetsSet    Target[]       @relation("TargetSetBy")
 
-  whatsappMessagesSent WhatsAppMessage[] @relation("WhatsAppMessageSentBy")
+  whatsappMessagesSent WhatsAppMessage[]    @relation("WhatsAppMessageSentBy")
+  whatsappThreadReads  WhatsAppThreadRead[]
 
   employeeActivities EmployeeActivity[]
   tasksOwned         Task[]             @relation("TaskOwner")
@@ -704,6 +705,7 @@ model Lead {
 
   activityLogs       LeadActivityLog[]
   whatsappMessages   WhatsAppMessage[]
+  whatsappReads      WhatsAppThreadRead[]
   employeeActivities EmployeeActivity[]
   tasks              Task[]
   attendanceReports  AttendanceLead[]
@@ -1093,6 +1095,10 @@ model WhatsAppIntegration {
   // AES-256-GCM ciphertext (iv + authTag + ciphertext, base64), never
   // returned by any API response. See EncryptionService.
   accessTokenEncrypted String
+  // The Meta app's App Secret, same encryption — used to check the
+  // X-Hub-Signature-256 header on every webhook POST. Optional: when unset,
+  // the app-wide META_APP_SECRET env var is used instead.
+  appSecretEncrypted   String?
 
   // Unique per-org path segment for the webhook URL — an opaque random
   // token, not the organizationId itself, so the callback URL alone can't
@@ -1114,7 +1120,8 @@ model WhatsAppIntegration {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  messages WhatsAppMessage[]
+  messages      WhatsAppMessage[]
+  webhookEvents WhatsAppWebhookEvent[]
 
   @@map("whatsapp_integrations")
 }
@@ -1143,10 +1150,23 @@ model WhatsAppMessage {
   toPhone   String
 
   // "text" | "image" | "document" | "audio" | "video" | "location" | "sticker" | ...
-  messageType   String  @default("text")
-  textBody      String?
-  mediaId       String?
-  mediaMimeType String?
+  messageType     String  @default("text")
+  textBody        String?
+  mediaId         String?
+  mediaMimeType   String?
+  // Inbound media copied to our own storage (UPLOADS_DIR/whatsapp-media) —
+  // Meta's download URLs expire within minutes, so the file is fetched once
+  // when the webhook is processed. mediaError holds why that failed.
+  mediaStorageKey String?
+  mediaFileName   String?
+  mediaSize       Int?
+  mediaError      String?
+
+  // The business phone_number_id the message came in on / went out from
+  // (webhook value.metadata.phone_number_id for inbound).
+  phoneNumberId String?
+  // The message object exactly as Meta sent it (inbound only).
+  rawPayload    Json?
 
   status       WhatsAppMessageStatus @default(SENT)
   errorCode    String?
@@ -1164,6 +1184,55 @@ model WhatsAppMessage {
   @@index([leadId, createdAt])
   @@index([integrationId])
   @@map("whatsapp_messages")
+}
+
+enum WhatsAppWebhookEventStatus {
+  PENDING
+  PROCESSED
+  IGNORED
+  FAILED
+}
+
+// Every POST Meta makes to the WhatsApp webhook, stored raw before any
+// processing — the audit trail behind the WhatsApp Debug Console. Rows older
+// than WHATSAPP_WEBHOOK_EVENT_RETENTION_DAYS (default 14) are purged daily.
+model WhatsAppWebhookEvent {
+  id             String              @id @default(uuid())
+  organizationId String
+  integrationId  String
+  integration    WhatsAppIntegration @relation(fields: [integrationId], references: [id], onDelete: Cascade)
+
+  receivedAt     DateTime @default(now())
+  // true = X-Hub-Signature-256 matched, false = it didn't (request rejected
+  // with 401), null = not checked because no App Secret is configured.
+  signatureValid Boolean?
+  object         String?
+  phoneNumberId  String?
+  // "messages" | "statuses" | "messages+statuses" | "other"
+  eventType      String
+  rawPayload     Json
+
+  processingStatus WhatsAppWebhookEventStatus @default(PENDING)
+  errorMessage     String?
+  processedAt      DateTime?
+
+  @@index([organizationId, receivedAt])
+  @@index([processingStatus, receivedAt])
+  @@map("whatsapp_webhook_events")
+}
+
+// When a user last opened a lead's WhatsApp thread — inbound messages newer
+// than this count as unread for that user in the inbox.
+model WhatsAppThreadRead {
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  leadId     String
+  lead       Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  lastReadAt DateTime @default(now())
+
+  @@id([userId, leadId])
+  @@index([leadId])
+  @@map("whatsapp_thread_reads")
 }
 
 // One "what did I do today" entry, logged by the employee themselves after
