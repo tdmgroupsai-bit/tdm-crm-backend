@@ -56,4 +56,11 @@ export class WhatsAppIntegrationController {
   disable(@CurrentUser() user: AuthenticatedUser) {
     return this.service.disable(user.organizationId);
   }
+
+  // Unlike DELETE above (a reversible "disable"), this wipes the integration,
+  // its chat history and webhook log so another number can be connected.
+  @Delete('permanent')
+  remove(@CurrentUser() user: AuthenticatedUser) {
+    return this.service.remove(user.organizationId);
+  }
 }

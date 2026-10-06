@@ -7,6 +7,7 @@ import { EncryptionService } from '../../../common/crypto/encryption.service';
 import { ConnectWhatsAppIntegrationDto } from '../dto/connect-whatsapp-integration.dto';
 import { UpdateWhatsAppIntegrationDto } from '../dto/update-whatsapp-integration.dto';
 import { MetaApiError, MetaWhatsAppClientService } from './meta-whatsapp-client.service';
+import { WhatsAppMediaStorageService } from './whatsapp-media-storage.service';
 
 @Injectable()
 export class WhatsAppIntegrationService {
@@ -15,6 +16,7 @@ export class WhatsAppIntegrationService {
     private readonly config: ConfigService,
     private readonly encryption: EncryptionService,
     private readonly metaClient: MetaWhatsAppClientService,
+    private readonly mediaStorage: WhatsAppMediaStorageService,
   ) {}
 
   private buildWebhookUrl(slug: string): string {
@@ -198,6 +200,32 @@ export class WhatsAppIntegrationService {
       data: { isActive: true },
     });
     return this.toResponse(updated, false);
+  }
+
+  /**
+   * Permanently removes the org's WhatsApp setup so a different number can
+   * be connected from scratch: the integration row, its webhook event log
+   * (cascades), every stored message and their media files. Leads that were
+   * captured from WhatsApp are kept.
+   */
+  async remove(organizationId: string) {
+    const integration = await this.findOrThrow(organizationId);
+
+    const withMedia = await this.prisma.whatsAppMessage.findMany({
+      where: { integrationId: integration.id, mediaStorageKey: { not: null } },
+      select: { mediaStorageKey: true },
+    });
+
+    // Messages have no cascade onto the integration, so they go first.
+    await this.prisma.$transaction([
+      this.prisma.whatsAppMessage.deleteMany({ where: { integrationId: integration.id } }),
+      this.prisma.whatsAppIntegration.delete({ where: { id: integration.id } }),
+    ]);
+
+    // Only once the rows are gone, so a failed delete never orphans a message.
+    await Promise.all(withMedia.map((m) => this.mediaStorage.delete(m.mediaStorageKey!)));
+
+    return { success: true };
   }
 
   private async findOrThrow(organizationId: string): Promise<WhatsAppIntegration> {

@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import { createReadStream, createWriteStream, ReadStream } from 'fs';
@@ -33,6 +33,7 @@ const EXTENSIONS: Record<string, string> = {
  */
 @Injectable()
 export class WhatsAppMediaStorageService {
+  private readonly logger = new Logger(WhatsAppMediaStorageService.name);
   private readonly dir: string;
 
   constructor(config: ConfigService) {
@@ -64,5 +65,17 @@ export class WhatsAppMediaStorageService {
     const path = join(this.dir, key);
     const info = await stat(path).catch(() => null);
     return info?.isFile() ? { stream: createReadStream(path), size: info.size } : null;
+  }
+
+  /** Best-effort: a file already gone is fine, anything else is logged, not thrown. */
+  async delete(key: string): Promise<void> {
+    if (!/^[0-9a-f-]{36}(\.[a-z0-9]+)?$/i.test(key)) return;
+    try {
+      await unlink(join(this.dir, key));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.logger.warn(`Could not delete WhatsApp media file ${key}: ${error}`);
+      }
+    }
   }
 }
