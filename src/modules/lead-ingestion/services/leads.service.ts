@@ -464,8 +464,9 @@ export class LeadsService {
       where: {
         id,
         organizationId: actor.organizationId,
-        // A Manager can't open another team's (or an unassigned) lead.
-        ...(actor.role === UserRole.MANAGER ? managerLeadScope(actor.userId) : {}),
+        // Same scope as the list: a Manager can't open another team's (or an
+        // unassigned) lead, and an individual contributor only their own.
+        ...leadVisibilityWhere(actor),
       },
       include: {
         activityLogs: { orderBy: { createdAt: 'desc' } },
