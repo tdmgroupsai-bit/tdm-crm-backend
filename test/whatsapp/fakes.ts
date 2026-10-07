@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto';
 import { Prisma, WhatsAppIntegration, WhatsAppIntegrationStatus } from '@prisma/client';
 import { WhatsAppWebhookService } from '../../src/modules/whatsapp-integration/services/whatsapp-webhook.service';
-import { MetaStatus, MetaWebhookPayload } from '../../src/modules/whatsapp-integration/utils/whatsapp-payload.util';
+import { MetaReferral, MetaStatus, MetaWebhookPayload } from '../../src/modules/whatsapp-integration/utils/whatsapp-payload.util';
 
 export const APP_SECRET = '0123456789abcdef0123456789abcdef';
 
@@ -107,8 +107,24 @@ export class FakePrisma {
   };
 }
 
+/**
+ * What the lead-routing collaborators answer, and what they were asked —
+ * set the first block before a message comes in, read the second after.
+ */
+export class RoutingStubs {
+  routesByProject = false;
+  allocation: { assigneeId: string | null; outcome: string } = { assigneeId: 'user-1', outcome: 'ORG_WIDE' };
+  /** The project the ad or message resolves to. */
+  project: { id: string; name: string; matchedBy: string } | null = null;
+
+  allocatedProjectIds: (string | null)[] = [];
+  recordedAds: Row[] = [];
+  captured: { lead: Row; channel: string; actionNeeded: string | null | undefined }[] = [];
+  reEnquiries: Row[] = [];
+}
+
 /** A real WhatsAppWebhookService over FakePrisma, with every other collaborator stubbed. */
-export function makeWebhookService(prisma: FakePrisma, env: Record<string, string> = {}) {
+export function makeWebhookService(prisma: FakePrisma, env: Record<string, string> = {}, routing = new RoutingStubs()) {
   const config = { get: (key: string) => env[key] };
   const encryption = { decrypt: (value: string) => value.replace(/^enc:/, '') };
   const metaClient = {
@@ -116,9 +132,34 @@ export function makeWebhookService(prisma: FakePrisma, env: Record<string, strin
     downloadMedia: async () => ({ body: null }),
   };
   const mediaStorage = { save: async () => ({ key: `${randomUUID()}.jpg`, size: 10 }) };
-  const allocation = { selectAssignee: async () => 'user-1' };
-  const dedup = { findExistingByPhone: async () => null, recordReEnquiry: async (lead: Row) => ({ lead }) };
-  const notifications = { notifyCaptured: async () => undefined, notifyAssigned: async () => undefined };
+  const allocation = {
+    routesByProject: async () => routing.routesByProject,
+    allocateToManager: async (_organizationId: string, projectId: string | null) => {
+      routing.allocatedProjectIds.push(projectId);
+      return routing.allocation;
+    },
+  };
+  const dedup = {
+    findExistingByPhone: async () => null,
+    recordReEnquiry: async (lead: Row, enquiry: Row) => {
+      routing.reEnquiries.push(enquiry);
+      return { lead };
+    },
+  };
+  const notifications = {
+    notifyCaptured: async (lead: Row, channel: string, _capturedById: unknown, actionNeeded?: string | null) => {
+      routing.captured.push({ lead, channel, actionNeeded });
+    },
+    notifyAssigned: async () => undefined,
+  };
+  const adSources = {
+    record: async (organizationId: string, referral: Row) => {
+      const row = { id: `ad-source-${referral.adId}`, organizationId, projectId: null, ...referral };
+      routing.recordedAds.push(row);
+      return row;
+    },
+    resolveProject: async () => routing.project,
+  };
 
   return new WhatsAppWebhookService(
     prisma as never,
@@ -129,12 +170,13 @@ export function makeWebhookService(prisma: FakePrisma, env: Record<string, strin
     allocation as never,
     dedup as never,
     notifications as never,
+    adSources as never,
   );
 }
 
 /** A realistic Cloud API webhook body: one inbound message and/or statuses. */
 export function inboundTextPayload(
-  opts: { wamid?: string; from?: string; text?: string; phoneNumberId?: string } = {},
+  opts: { wamid?: string; from?: string; text?: string; phoneNumberId?: string; referral?: MetaReferral } = {},
 ): MetaWebhookPayload {
   const from = opts.from ?? '919812345678';
   return {
@@ -156,6 +198,7 @@ export function inboundTextPayload(
                   timestamp: '1759500000',
                   type: 'text',
                   text: { body: opts.text ?? 'Is the 3BHK still available?' },
+                  ...(opts.referral ? { referral: opts.referral } : {}),
                 },
               ],
             },

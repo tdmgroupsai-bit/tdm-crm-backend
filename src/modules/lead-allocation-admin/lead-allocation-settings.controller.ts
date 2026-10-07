@@ -72,6 +72,20 @@ export class LeadAllocationSettingsController {
     return this.settingsService.updateLostLeadReallocation(user.organizationId, dto);
   }
 
+  @Patch('platform-project-routing')
+  @Roles(UserRole.ADMIN)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary:
+      "Toggle project-wise routing for portal/ad-platform leads: when on, a lead that names a project (its name or one of its keywords) rotates among that project's Managers; when off (default), platform leads rotate across every Manager",
+  })
+  updatePlatformProjectRouting(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: UpdateAutoAllocationDto,
+  ) {
+    return this.settingsService.updatePlatformProjectRouting(user.organizationId, dto);
+  }
+
   @Post('projects/:projectId/presales')
   @Roles(UserRole.ADMIN, UserRole.MANAGER)
   @ApiBearerAuth('access-token')

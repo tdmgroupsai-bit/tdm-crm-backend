@@ -6,6 +6,7 @@ import { LeadAllocationService } from './services/lead-allocation.service';
 import { LeadsWebhookService } from './services/leads-webhook.service';
 import { LeadDedupService } from './services/lead-dedup.service';
 import { LeadNotificationsService } from './services/lead-notifications.service';
+import { LeadProjectMatcherService } from './services/lead-project-matcher.service';
 import { LeadImportService } from './services/lead-import.service';
 import { LeadImportStorageService } from './services/lead-import-storage.service';
 
@@ -17,6 +18,7 @@ import { LeadImportStorageService } from './services/lead-import-storage.service
     LeadsWebhookService,
     LeadDedupService,
     LeadNotificationsService,
+    LeadProjectMatcherService,
     LeadImportService,
     LeadImportStorageService,
   ],

@@ -256,8 +256,8 @@ enum LeadAllocationMode {
 }
 
 // Which team a round-robin cursor rotates through: new leads from manual
-// entry, WhatsApp and Excel uploads go to PRESALES; hot leads from portals
-// and ads go straight to a MANAGER.
+// entry and Excel uploads go to PRESALES; hot leads from portals and ads,
+// and WhatsApp leads, go straight to a MANAGER.
 enum LeadAllocationPool {
   PRESALES
   MANAGER
@@ -270,7 +270,11 @@ enum LeadAllocationPool {
 //               Manager's presales team; a Manager's across their own team
 //               and the teams of the Managers they picked as collaborators
 //               (see LeadImportBatch)
-//  MANUAL / WHATSAPP — allocated to Presales
+//  WHATSAPP     an inbound WhatsApp message — allocated to a Manager: one
+//               of its project's Managers when the ad or message it came
+//               from points at a project (see WhatsAppAdSource), any
+//               Manager otherwise
+//  MANUAL       allocated to Presales
 enum LeadIntakeChannel {
   MANUAL
   PLATFORM
@@ -350,6 +354,12 @@ model Organization {
   leadAllocationMode    LeadAllocationMode @default(ORG_WIDE)
   autoAllocationEnabled Boolean            @default(true)
 
+  // Hot leads from portals/ad platforms that name a project (its name or one
+  // of its keywords) rotate among that project's Managers instead of across
+  // every Manager. Its own switch — leadAllocationMode decides the same for
+  // WhatsApp leads.
+  projectWisePlatformLeads Boolean @default(false)
+
   // MANUAL: Admin/Manager hand-picks or bulk-shuffles lost leads on demand.
   // AUTO: the instant a lead is marked LOST it's immediately reassigned to a
   // different eligible team member (never back to whoever lost it).
@@ -381,6 +391,7 @@ model Organization {
 
   whatsappIntegration WhatsAppIntegration?
   whatsappMessages    WhatsAppMessage[]
+  whatsappAdSources   WhatsAppAdSource[]
 
   employeeActivities EmployeeActivity[]
   tasks              Task[]
@@ -483,8 +494,9 @@ model User {
   targets       Target[]       @relation("TargetEmployee")
   targetsSet    Target[]       @relation("TargetSetBy")
 
-  whatsappMessagesSent WhatsAppMessage[]    @relation("WhatsAppMessageSentBy")
-  whatsappThreadReads  WhatsAppThreadRead[]
+  whatsappMessagesSent    WhatsAppMessage[]    @relation("WhatsAppMessageSentBy")
+  whatsappThreadReads     WhatsAppThreadRead[]
+  whatsappAdSourcesMapped WhatsAppAdSource[]   @relation("WhatsAppAdSourceMappedBy")
 
   employeeActivities EmployeeActivity[]
   tasksOwned         Task[]             @relation("TaskOwner")
@@ -667,6 +679,12 @@ model Lead {
   // presales allocation rules they were created under.
   intakeChannel LeadIntakeChannel?
 
+  // The Click-to-WhatsApp ad this lead's first message came from, if any.
+  // A lead whose ad isn't mapped to a project yet waits unassigned (when the
+  // organization routes project-wise) until an Admin maps the ad.
+  adSourceId String?
+  adSource   WhatsAppAdSource? @relation(fields: [adSourceId], references: [id], onDelete: SetNull)
+
   // Set for leads from an Admin's Excel upload — who provided them, and when.
   importBatchId String?
   importBatch   LeadImportBatch? @relation(fields: [importBatchId], references: [id], onDelete: SetNull)
@@ -724,6 +742,7 @@ model Lead {
   @@index([organizationId, nextFollowUpAt])
   @@index([importBatchId])
   @@index([assignedToId, convertedAt])
+  @@index([adSourceId])
   @@map("leads")
 }
 
@@ -864,6 +883,12 @@ model Project {
 
   activePlatforms LeadSource[]
 
+  // Words that mark an enquiry as being about this project ("green valley",
+  // "GV plots"), on top of the project's own name — matched against a new
+  // WhatsApp lead's first message and the ad it came from, and against what
+  // a portal/ad-platform lead says (project name, interest, message).
+  whatsappKeywords String[] @default([]) @map("whatsapp_keywords")
+
   // Sales brochure (PDF or image), stored on the backend's disk as
   // UPLOADS_DIR/brochures/<brochure_storage_key>. brochure_token is the
   // unguessable id in its public link — the link is sent to customers over
@@ -878,9 +903,10 @@ model Project {
 
   isActive Boolean @default(true)
 
-  managers ProjectManager[]
-  presales ProjectPresales[]
-  leads    Lead[]
+  managers  ProjectManager[]
+  presales  ProjectPresales[]
+  leads     Lead[]
+  adSources WhatsAppAdSource[]
 
   allocationStates LeadAllocationState[]
 
@@ -1219,6 +1245,43 @@ model WhatsAppWebhookEvent {
   @@index([organizationId, receivedAt])
   @@index([processingStatus, receivedAt])
   @@map("whatsapp_webhook_events")
+}
+
+// One Meta ad (or boosted post) that has sent the organization a
+// Click-to-WhatsApp lead, as reported in the first message's `referral`
+// block. An Admin maps it to the project it advertises, after which every
+// lead from that ad is tagged with — and routed by — that project.
+model WhatsAppAdSource {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  // Meta's ad / post id (referral.source_id).
+  adId       String
+  // "ad" | "post"
+  sourceType String  @default("ad")
+  // As last seen — an ad's copy can be edited while it runs.
+  headline   String?
+  body       String?
+  sourceUrl  String?
+
+  // Null = not mapped yet.
+  projectId  String?
+  project    Project?  @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  // Null with a projectId = mapped automatically, because the ad's own
+  // headline/body named the project (see Project.whatsappKeywords).
+  mappedById String?
+  mappedBy   User?     @relation("WhatsAppAdSourceMappedBy", fields: [mappedById], references: [id], onDelete: SetNull)
+  mappedAt   DateTime?
+
+  firstSeenAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+
+  leads Lead[]
+
+  @@unique([organizationId, adId])
+  @@index([organizationId, projectId])
+  @@map("whatsapp_ad_sources")
 }
 
 // When a user last opened a lead's WhatsApp thread — inbound messages newer

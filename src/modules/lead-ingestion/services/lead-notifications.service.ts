@@ -124,8 +124,15 @@ export class LeadNotificationsService {
   /**
    * @param channel Where the lead came from, e.g. "Magic Bricks" or "manual entry by a@b.com".
    * @param capturedById Whoever keyed the lead in by hand — they already know about it.
+   * @param actionNeeded Something only an Admin can sort out for this lead (e.g. its project has no
+   *   team yet) — added to the Admins' notification, which is then titled as needing action.
    */
-  async notifyCaptured(lead: Lead, channel: string, capturedById?: string | null): Promise<void> {
+  async notifyCaptured(
+    lead: Lead,
+    channel: string,
+    capturedById?: string | null,
+    actionNeeded?: string | null,
+  ): Promise<void> {
     try {
       const assignee = lead.assignedToId
         ? await this.prisma.user.findUnique({
@@ -147,23 +154,28 @@ export class LeadNotificationsService {
           // The assignee gets the more specific LEAD_ASSIGNED instead.
           id: { notIn: [capturedById, lead.assignedToId].filter((id): id is string => !!id) },
         },
-        select: { id: true },
+        select: { id: true, role: true },
       });
       if (recipients.length === 0) return;
 
       const isHot = lead.intakeChannel === LeadIntakeChannel.PLATFORM;
+      const title = `${isHot ? 'New hot lead' : 'New lead'}: ${lead.fullName}`;
+      const message = `${formatLeadNumber(lead.leadNumber)} came in via ${channel} — ${
+        assignee ? `assigned to ${assignee.firstName} ${assignee.lastName}` : 'not assigned yet, needs allocation'
+      }.`;
 
       await this.prisma.notification.createMany({
-        data: recipients.map(({ id }) => ({
-          organizationId: lead.organizationId,
-          userId: id,
-          type: NotificationType.LEAD_CAPTURED,
-          title: `${isHot ? 'New hot lead' : 'New lead'}: ${lead.fullName}`,
-          message: `${formatLeadNumber(lead.leadNumber)} came in via ${channel} — ${
-            assignee ? `assigned to ${assignee.firstName} ${assignee.lastName}` : 'not assigned yet, needs allocation'
-          }.`,
-          leadId: lead.id,
-        })),
+        data: recipients.map(({ id, role }) => {
+          const needsAction = !!actionNeeded && role === UserRole.ADMIN;
+          return {
+            organizationId: lead.organizationId,
+            userId: id,
+            type: NotificationType.LEAD_CAPTURED,
+            title: needsAction ? `Action needed — ${title[0].toLowerCase()}${title.slice(1)}` : title,
+            message: needsAction ? truncate(`${message} ${actionNeeded}`) : message,
+            leadId: lead.id,
+          };
+        }),
       });
     } catch (error) {
       this.logger.warn(`Could not send lead-captured notifications for lead ${lead.id}: ${error}`);

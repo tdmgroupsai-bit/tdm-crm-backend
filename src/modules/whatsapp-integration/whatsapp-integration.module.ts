@@ -11,6 +11,8 @@ import { WhatsAppMessagingService } from './services/whatsapp-messaging.service'
 import { MetaWhatsAppClientService } from './services/meta-whatsapp-client.service';
 import { WhatsAppMediaStorageService } from './services/whatsapp-media-storage.service';
 import { WhatsAppDebugService } from './services/whatsapp-debug.service';
+import { WhatsAppAdSourcesController } from './controllers/whatsapp-ad-sources.controller';
+import { WhatsAppAdSourceService } from './services/whatsapp-ad-source.service';
 
 @Module({
   // Needs LeadAllocationService to auto-assign leads captured from inbound
@@ -22,8 +24,10 @@ import { WhatsAppDebugService } from './services/whatsapp-debug.service';
     WhatsAppChatController,
     WhatsAppInboxController,
     WhatsAppDebugController,
+    WhatsAppAdSourcesController,
   ],
   providers: [
+    WhatsAppAdSourceService,
     WhatsAppIntegrationService,
     WhatsAppWebhookService,
     WhatsAppMessagingService,

@@ -558,6 +558,17 @@ export class WhatsAppDebugService {
                     timestamp: String(Math.floor(Date.now() / 1000)),
                     type: 'text',
                     text: { body: dto.text?.trim() || 'Hi! This is a simulated WhatsApp message from the debug console.' },
+                    ...(dto.adId?.trim()
+                      ? {
+                          referral: {
+                            source_type: 'ad',
+                            source_id: dto.adId.trim(),
+                            source_url: `https://fb.me/simulated-${dto.adId.trim()}`,
+                            headline: dto.adHeadline?.trim() || undefined,
+                            body: dto.adBody?.trim() || undefined,
+                          },
+                        }
+                      : {}),
                   },
                 ],
               },

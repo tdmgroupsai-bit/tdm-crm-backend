@@ -36,4 +36,21 @@ export class SimulateInboundDto {
   @IsString()
   @MaxLength(100)
   name?: string;
+
+  // Set to simulate the first message after a Click-to-WhatsApp ad is
+  // tapped: Meta's ad id, plus the ad's copy.
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  adId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  adHeadline?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  adBody?: string;
 }

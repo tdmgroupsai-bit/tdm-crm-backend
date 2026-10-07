@@ -26,7 +26,8 @@ import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
 import { UpdateLeadFollowUpDto } from '../dto/update-lead-followup.dto';
 import { UpdateLeadDetailsDto } from '../dto/update-lead-details.dto';
-import { allocationPoolFor, LeadAllocationService } from './lead-allocation.service';
+import { allocationPoolFor, LeadAllocationService, projectTeamActionNeeded } from './lead-allocation.service';
+import { LeadProjectMatcherService } from './lead-project-matcher.service';
 import { alternatePhoneFields, formatLeadNumber, formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
 import { LeadChangeActor, LeadFieldChange, LeadNotificationsService } from './lead-notifications.service';
 
@@ -64,15 +65,17 @@ function chunked<T>(items: T[], size = BULK_CHUNK_SIZE): T[][] {
 }
 
 /**
- * Which pool a lost lead is reshuffled within. A hot lead normally moves
- * between Managers, but one a Manager handed to their team is presales work
- * by then, so it's reshuffled among presales instead.
+ * Which pool a lost lead is reshuffled within. A hot or WhatsApp lead
+ * normally moves between Managers, but one a Manager handed to their team
+ * (or a WhatsApp lead from when those went straight to presales) is presales
+ * work by then, so it's reshuffled among presales instead.
  */
 function reallocationPool(channel: LeadIntakeChannel | null, holderRole: UserRole | null | undefined): LeadAllocationPool {
-  if (channel === LeadIntakeChannel.PLATFORM && holderRole && holderRole !== UserRole.MANAGER) {
+  const pool = allocationPoolFor(channel);
+  if (pool === LeadAllocationPool.MANAGER && holderRole && holderRole !== UserRole.MANAGER) {
     return LeadAllocationPool.PRESALES;
   }
-  return allocationPoolFor(channel);
+  return pool;
 }
 
 type AssignTarget = { id: string; firstName: string; lastName: string; role: UserRole; managerId: string | null };
@@ -99,6 +102,7 @@ export class LeadsService {
     private readonly allocationService: LeadAllocationService,
     private readonly dedupService: LeadDedupService,
     private readonly leadNotifications: LeadNotificationsService,
+    private readonly projectMatcher: LeadProjectMatcherService,
   ) {}
 
   /**
@@ -213,8 +217,15 @@ export class LeadsService {
       return { lead, deduplicated: true };
     }
 
-    // Portal leads are hot leads, handled by a Manager (see LeadsWebhookService.ingest).
-    const assignedToId = await this.allocationService.selectManagerAssignee(organizationId);
+    // Portal leads are hot leads, handled by a Manager — tagged and routed
+    // by project the same way as LeadsWebhookService.ingest.
+    const project = await this.projectMatcher.matchPlatformLead(organizationId, { propertyInterest: dto.propertyInterest });
+    const allocation = await this.allocationService.allocateToManager(
+      organizationId,
+      project?.id ?? null,
+      LeadIntakeChannel.PLATFORM,
+    );
+    const assignedToId = allocation.assigneeId;
 
     const lead = await this.prisma.lead.create({
       data: {
@@ -225,6 +236,7 @@ export class LeadsService {
         phone: dto.phone,
         phoneNormalized: normalizePhone(dto.phone),
         email: dto.email,
+        projectId: project?.id,
         propertyInterest: dto.propertyInterest,
         rawPayload: dto.rawPayload as any,
         status: assignedToId ? LeadStatus.ASSIGNED : LeadStatus.NEW,
@@ -240,13 +252,24 @@ export class LeadsService {
         leadId: lead.id,
         type: LeadActivityType.CREATED,
         description: `Hot lead ingested from portal ${dto.source} (external id: ${dto.sourceLeadId})${
-          assignedToId ? ' and auto-assigned to a manager' : ''
-        }`,
-        metadata: { assignedToId, source: dto.source, intakeChannel: LeadIntakeChannel.PLATFORM },
+          project ? ` for project ${project.name}` : ''
+        }${assignedToId ? ' and auto-assigned to a manager' : ''}`,
+        metadata: {
+          assignedToId,
+          source: dto.source,
+          projectId: project?.id ?? null,
+          allocation: allocation.outcome,
+          intakeChannel: LeadIntakeChannel.PLATFORM,
+        },
       },
     });
 
-    await this.leadNotifications.notifyCaptured(lead, formatSourceLabel(dto.source));
+    await this.leadNotifications.notifyCaptured(
+      lead,
+      formatSourceLabel(dto.source),
+      null,
+      project ? projectTeamActionNeeded(allocation, project.name) : null,
+    );
     await this.leadNotifications.notifyAssigned(lead, {
       how: `a hot lead from ${formatSourceLabel(dto.source)} — follow it up yourself`,
     });
@@ -473,6 +496,8 @@ export class LeadsService {
         assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
         project: { select: { id: true, name: true } },
         importBatch: IMPORT_BATCH_SUMMARY,
+        // The Click-to-WhatsApp ad the lead came from, if any.
+        adSource: { select: { id: true, adId: true, headline: true, sourceUrl: true, projectId: true } },
         // Lets the detail page show the WhatsApp chat for any lead that has
         // one — not only WHATSAPP-sourced leads, since a portal lead who
         // later messages on WhatsApp is matched onto their existing lead.

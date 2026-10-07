@@ -7,6 +7,7 @@ import {
   LeadSource,
   LeadStatus,
   Prisma,
+  WhatsAppAdSource,
   WhatsAppIntegration,
   WhatsAppIntegrationStatus,
   WhatsAppMessageDirection,
@@ -16,13 +17,19 @@ import {
 import { timingSafeEqual } from 'crypto';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { EncryptionService } from '../../../common/crypto/encryption.service';
-import { LeadAllocationService } from '../../lead-ingestion/services/lead-allocation.service';
+import {
+  LeadAllocationService,
+  ManagerAllocationOutcome,
+  projectTeamActionNeeded,
+} from '../../lead-ingestion/services/lead-allocation.service';
 import { LeadDedupService, normalizePhone } from '../../lead-ingestion/services/lead-dedup.service';
 import { LeadNotificationsService } from '../../lead-ingestion/services/lead-notifications.service';
 import { MetaWhatsAppClientService } from './meta-whatsapp-client.service';
 import { MAX_WHATSAPP_MEDIA_BYTES, WhatsAppMediaStorageService } from './whatsapp-media-storage.service';
+import { describeAd, ResolvedProject, WhatsAppAdSourceService } from './whatsapp-ad-source.service';
 import { isValidWebhookSignature } from '../utils/whatsapp-signature.util';
 import {
+  extractAdReferral,
   extractContent,
   mapMetaStatus,
   MetaMessage,
@@ -34,6 +41,12 @@ import {
 } from '../utils/whatsapp-payload.util';
 
 const DEFAULT_EVENT_RETENTION_DAYS = 14;
+
+const PROJECT_MATCH_LABEL: Record<ResolvedProject['matchedBy'], string> = {
+  AD: 'the ad is linked to it',
+  AD_KEYWORD: 'the ad names it',
+  MESSAGE_KEYWORD: 'the message names it',
+};
 
 /** What processing one webhook POST found: failures mark the event FAILED, notes are informational. */
 export interface WebhookProcessingResult {
@@ -59,6 +72,7 @@ export class WhatsAppWebhookService implements OnApplicationBootstrap {
     private readonly allocationService: LeadAllocationService,
     private readonly dedupService: LeadDedupService,
     private readonly leadNotifications: LeadNotificationsService,
+    private readonly adSources: WhatsAppAdSourceService,
   ) {}
 
   findBySlug(slug: string): Promise<WhatsAppIntegration | null> {
@@ -255,8 +269,8 @@ export class WhatsAppWebhookService implements OnApplicationBootstrap {
     const contact = value.contacts?.find((c) => c.wa_id === message.from) ?? value.contacts?.[0];
     const profileName = contact?.profile?.name;
 
-    const lead = await this.findOrCreateLead(integration, waId, phone, profileName);
     const content = extractContent(message);
+    const lead = await this.findOrCreateLead(integration, waId, phone, profileName, message, content.textBody);
 
     let created;
     try {
@@ -340,46 +354,69 @@ export class WhatsAppWebhookService implements OnApplicationBootstrap {
    * later messages on WhatsApp gets the chat on their existing lead. The
    * first WhatsApp contact from someone already in the CRM, or a message
    * from a lost lead, counts as a re-enquiry (logged, and a lost lead is
-   * reopened). Only a number never seen before creates a new Lead, run
-   * through the normal autopilot/round-robin allocator like every channel.
+   * reopened), and so does tapping one of our ads again. Only a number never
+   * seen before creates a new Lead — tagged with the project its ad or first
+   * message points at, and routed by routeNewLead.
    */
   private async findOrCreateLead(
     integration: WhatsAppIntegration,
     waId: string,
     phone: string,
-    profileName?: string,
+    profileName: string | undefined,
+    message: MetaMessage,
+    messageText: string | undefined,
   ) {
+    const { organizationId } = integration;
+    const referral = extractAdReferral(message);
+    const adSource = referral ? await this.adSources.record(organizationId, referral) : null;
+    const source = adSource ? LeadSource.META_CLICK_TO_WHATSAPP : LeadSource.WHATSAPP;
+
+    // A lead first captured from an ad click is saved under the ad source.
     const existing =
       (await this.prisma.lead.findUnique({
         where: { source_sourceLeadId: { source: LeadSource.WHATSAPP, sourceLeadId: waId } },
-      })) ?? (await this.dedupService.findExistingByPhone(integration.organizationId, phone));
+      })) ??
+      (await this.prisma.lead.findUnique({
+        where: { source_sourceLeadId: { source: LeadSource.META_CLICK_TO_WHATSAPP, sourceLeadId: waId } },
+      })) ??
+      (await this.dedupService.findExistingByPhone(organizationId, phone));
 
     if (existing) {
       const hasThread = await this.prisma.whatsAppMessage.findFirst({
         where: { leadId: existing.id },
         select: { id: true },
       });
-      if (!hasThread || existing.status === LeadStatus.LOST) {
+      if (!hasThread || existing.status === LeadStatus.LOST || adSource) {
+        // Someone already in the CRM keeps their owner whichever project's ad
+        // they tap — the new interest is noted on their lead instead.
+        const advertised = adSource ? await this.adSources.resolveProject(organizationId, adSource, null) : null;
         const { lead } = await this.dedupService.recordReEnquiry(existing, {
-          source: LeadSource.WHATSAPP,
-          channel: 'WhatsApp',
-          details: { waId, profileName: profileName ?? null },
+          source,
+          channel: adSource ? `${describeAd(adSource)}${advertised ? ` for project ${advertised.name}` : ''}` : 'WhatsApp',
+          details: {
+            waId,
+            profileName: profileName ?? null,
+            ...(adSource ? { adId: adSource.adId, adHeadline: adSource.headline, projectId: advertised?.id ?? null } : {}),
+          },
         });
         return lead;
       }
       return existing;
     }
 
-    const assignedToId = await this.allocationService.selectAssignee(integration.organizationId, null);
+    const project = await this.adSources.resolveProject(organizationId, adSource, messageText);
+    const { assigneeId: assignedToId, outcome, actionNeeded } = await this.routeNewLead(organizationId, adSource, project);
 
     const lead = await this.prisma.lead.create({
       data: {
-        organizationId: integration.organizationId,
-        source: LeadSource.WHATSAPP,
+        organizationId,
+        source,
         sourceLeadId: waId,
         fullName: profileName?.trim() || `WhatsApp ${phone}`,
         phone,
         phoneNormalized: normalizePhone(phone),
+        projectId: project?.id ?? null,
+        adSourceId: adSource?.id ?? null,
         receivedAt: new Date(),
         status: assignedToId ? LeadStatus.ASSIGNED : LeadStatus.NEW,
         assignedToId,
@@ -388,21 +425,76 @@ export class WhatsAppWebhookService implements OnApplicationBootstrap {
       },
     });
 
+    const channel = adSource ? describeAd(adSource) : 'WhatsApp';
+
     await this.prisma.leadActivityLog.create({
       data: {
         leadId: lead.id,
         type: LeadActivityType.CREATED,
-        description: `Lead captured from an inbound WhatsApp message${assignedToId ? ' and auto-assigned' : ''}`,
-        metadata: { assignedToId, source: LeadSource.WHATSAPP },
+        description: `Lead captured from ${adSource ? channel : 'an inbound WhatsApp message'}${
+          project ? ` for project ${project.name} (${PROJECT_MATCH_LABEL[project.matchedBy]})` : ''
+        }${
+          assignedToId
+            ? ' and auto-assigned to a manager'
+            : outcome === 'AD_NOT_MAPPED'
+              ? ' — waiting for the ad to be linked to a project'
+              : ''
+        }`,
+        metadata: {
+          assignedToId,
+          source,
+          projectId: project?.id ?? null,
+          projectMatchedBy: project?.matchedBy ?? null,
+          adSourceId: adSource?.id ?? null,
+          adId: adSource?.adId ?? null,
+          allocation: outcome,
+        },
       },
     });
 
-    await this.leadNotifications.notifyCaptured(lead, 'WhatsApp');
-    await this.leadNotifications.notifyAssigned(lead, { how: 'auto-assigned from WhatsApp' });
+    await this.leadNotifications.notifyCaptured(lead, channel, null, actionNeeded);
+    await this.leadNotifications.notifyAssigned(lead, {
+      how: `auto-assigned from WhatsApp${project ? ` for project ${project.name}` : ''}`,
+    });
 
-    this.logger.log(`New WhatsApp lead ${lead.id} captured for org ${integration.organizationId}`);
+    this.logger.log(`New WhatsApp lead ${lead.id} captured for org ${organizationId} (${outcome})`);
 
     return lead;
+  }
+
+  /**
+   * Who a brand-new WhatsApp lead goes to. WhatsApp leads are a Manager's:
+   * one for a project rotates among that project's Managers, anything else
+   * among every Manager in the organization. `actionNeeded` is what an Admin
+   * has to sort out when that didn't go cleanly:
+   *  - the lead's ad isn't linked to a project yet (project-wise
+   *    organizations only) — it waits unassigned until the ad is mapped,
+   *    which hands it to that project's team (see mapToProject)
+   *  - the project has no Managers yet — it went org-wide meanwhile
+   *  - the project's Managers are all away today — it waits unassigned
+   */
+  private async routeNewLead(
+    organizationId: string,
+    adSource: WhatsAppAdSource | null,
+    project: ResolvedProject | null,
+  ): Promise<{ assigneeId: string | null; outcome: ManagerAllocationOutcome | 'AD_NOT_MAPPED'; actionNeeded: string | null }> {
+    if (adSource && !project && (await this.allocationService.routesByProject(organizationId))) {
+      return {
+        assigneeId: null,
+        outcome: 'AD_NOT_MAPPED',
+        actionNeeded:
+          `It came from ${describeAd(adSource)} that isn't linked to a project yet, so it is waiting unassigned. ` +
+          `Link the ad to its project and make sure that project has managers — the lead will then go to that project's team.`,
+      };
+    }
+
+    const allocation = await this.allocationService.allocateToManager(
+      organizationId,
+      project?.id ?? null,
+      LeadIntakeChannel.WHATSAPP,
+    );
+
+    return { ...allocation, actionNeeded: project ? projectTeamActionNeeded(allocation, project.name) : null };
   }
 
   /** Returns false when the status is for a message we never stored (e.g. sent from Meta's own test tools). */

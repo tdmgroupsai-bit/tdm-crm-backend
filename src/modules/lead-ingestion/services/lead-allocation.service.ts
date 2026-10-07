@@ -16,9 +16,60 @@ function startOfDay(input: Date = new Date()): Date {
   return d;
 }
 
-/** Hot leads from portals/ads are a Manager's to handle; every other channel goes to Presales. */
+/** Hot leads from portals/ads and WhatsApp leads are a Manager's to handle; every other channel goes to Presales. */
 export function allocationPoolFor(channel: LeadIntakeChannel | null | undefined): LeadAllocationPool {
-  return channel === LeadIntakeChannel.PLATFORM ? LeadAllocationPool.MANAGER : LeadAllocationPool.PRESALES;
+  return channel === LeadIntakeChannel.PLATFORM || channel === LeadIntakeChannel.WHATSAPP
+    ? LeadAllocationPool.MANAGER
+    : LeadAllocationPool.PRESALES;
+}
+
+/**
+ * Where a Manager allocation looked, so the caller can tell an Admin what to
+ * fix. `assigneeId` says whether anyone was actually picked.
+ *  PROJECT_TEAM              one of the project's own Managers
+ *  PROJECT_TEAM_UNAVAILABLE  the project has Managers, but all are absent or
+ *                            on leave today — the lead stays unassigned
+ *                            rather than leaving the project's team
+ *  NO_PROJECT_TEAM           the project has no Managers yet — rotated across
+ *                            every Manager in the organization instead
+ *  ORG_WIDE                  no project involved, or project-wise routing is
+ *                            off for the lead's channel
+ *  AUTOPILOT_OFF             auto-allocation is switched off
+ */
+export type ManagerAllocationOutcome =
+  | 'PROJECT_TEAM'
+  | 'PROJECT_TEAM_UNAVAILABLE'
+  | 'NO_PROJECT_TEAM'
+  | 'ORG_WIDE'
+  | 'AUTOPILOT_OFF';
+
+export interface ManagerAllocation {
+  assigneeId: string | null;
+  outcome: ManagerAllocationOutcome;
+}
+
+/**
+ * What an Admin has to sort out when a project lead couldn't simply go to
+ * its project's Managers — added to their "new lead" notification. Null when
+ * there's nothing to do.
+ */
+export function projectTeamActionNeeded(
+  { assigneeId, outcome }: ManagerAllocation,
+  projectName: string,
+): string | null {
+  if (outcome === 'NO_PROJECT_TEAM') {
+    return (
+      `Project ${projectName} has no managers yet${assigneeId ? ', so the lead went to the general manager rotation' : ''}. ` +
+      `Add managers to the project so its leads go to them.`
+    );
+  }
+  if (outcome === 'PROJECT_TEAM_UNAVAILABLE') {
+    return (
+      `Every manager on project ${projectName} is absent or on leave today, so the lead is waiting unassigned. ` +
+      `Assign it to someone, and consider adding more managers to the project.`
+    );
+  }
+  return null;
 }
 
 const POOL_ROLE: Record<LeadAllocationPool, UserRole> = {
@@ -143,28 +194,67 @@ export class LeadAllocationService {
   }
 
   /**
-   * Picks the Manager a hot lead from a portal/ad platform goes to: a
-   * round robin across every active Manager in the organization (projects
-   * don't narrow it), skipping anyone absent or on leave today. Follows the
-   * AutoPilot switch like every other channel.
+   * Picks the Manager a WhatsApp or portal/ad-platform lead goes to, and
+   * reports where it looked. Follows the AutoPilot switch like every other
+   * channel, and skips anyone absent or on leave today.
    *
-   * @returns The chosen manager's id, or null to leave the lead unassigned.
+   * With a `projectId`, when project-wise routing is on for the lead's
+   * channel, the lead rotates among the Managers assigned to that project —
+   * on a cursor of that project's own, shared by both channels — and never
+   * leaves them: if they're all away today the lead is left unassigned. A
+   * project with no Managers yet falls back to the org-wide rotation.
+   * Without a project, or with the channel's switch off, it's the org-wide
+   * rotation straight away.
+   *
+   * The two channels have their own switches: leadAllocationMode for
+   * WhatsApp leads, projectWisePlatformLeads for portal/ad-platform leads.
    */
-  async selectManagerAssignee(organizationId: string): Promise<string | null> {
+  async allocateToManager(
+    organizationId: string,
+    projectId: string | null,
+    channel: LeadIntakeChannel,
+  ): Promise<ManagerAllocation> {
     const organization = await this.prisma.organization.findUnique({
       where: { id: organizationId },
-      select: { autoAllocationEnabled: true },
+      select: { leadAllocationMode: true, autoAllocationEnabled: true, projectWisePlatformLeads: true },
     });
 
     if (organization && !organization.autoAllocationEnabled) {
-      this.logger.log(`AutoPilot is off for org ${organizationId}; leaving hot lead unassigned for manual allocation`);
-      return null;
+      this.logger.log(`AutoPilot is off for org ${organizationId}; leaving lead unassigned for manual allocation`);
+      return { assigneeId: null, outcome: 'AUTOPILOT_OFF' };
     }
+
+    const projectWise =
+      channel === LeadIntakeChannel.PLATFORM
+        ? !!organization?.projectWisePlatformLeads
+        : organization?.leadAllocationMode === LeadAllocationMode.PROJECT_WISE;
+    const wantsProjectTeam = projectWise && !!projectId;
+
+    if (wantsProjectTeam) {
+      const projectManagerIds = await this.getProjectManagerPool(organizationId, projectId!);
+      if (projectManagerIds.length > 0) {
+        const assigneeId = await this.rotateAndPersist(
+          organizationId,
+          projectId!,
+          LeadAllocationPool.MANAGER,
+          projectManagerIds,
+          await this.getUnavailableUserIds(projectManagerIds),
+        );
+        if (!assigneeId) {
+          this.logger.warn(
+            `All ${projectManagerIds.length} Manager(s) on project ${projectId} are absent/on leave today; leaving lead unassigned`,
+          );
+        }
+        return { assigneeId, outcome: assigneeId ? 'PROJECT_TEAM' : 'PROJECT_TEAM_UNAVAILABLE' };
+      }
+    }
+
+    const outcome: ManagerAllocationOutcome = wantsProjectTeam ? 'NO_PROJECT_TEAM' : 'ORG_WIDE';
 
     const managerIds = await this.getOrgWidePool(organizationId, LeadAllocationPool.MANAGER);
     if (managerIds.length === 0) {
-      this.logger.warn(`No active Managers to hand a hot lead to in org ${organizationId}`);
-      return null;
+      this.logger.warn(`No active Managers to hand a lead to in org ${organizationId}`);
+      return { assigneeId: null, outcome };
     }
 
     const unavailableUserIds = await this.getUnavailableUserIds(managerIds);
@@ -178,22 +268,32 @@ export class LeadAllocationService {
 
     if (!assigneeId) {
       this.logger.warn(
-        `All ${managerIds.length} Manager(s) are absent/on leave today in org ${organizationId}; leaving hot lead unassigned`,
+        `All ${managerIds.length} Manager(s) are absent/on leave today in org ${organizationId}; leaving lead unassigned`,
       );
     }
 
-    return assigneeId;
+    return { assigneeId, outcome };
   }
 
-  /** New-lead allocation for a lead's channel: a Manager for hot platform leads, Presales otherwise. */
-  selectAssigneeForChannel(
+  /** Whether the organization routes leads to each project's own team (PROJECT_WISE) rather than across everyone. */
+  async routesByProject(organizationId: string): Promise<boolean> {
+    const organization = await this.prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { leadAllocationMode: true },
+    });
+    return organization?.leadAllocationMode === LeadAllocationMode.PROJECT_WISE;
+  }
+
+  /** New-lead allocation for a lead's channel: a Manager for hot platform leads and WhatsApp leads, Presales otherwise. */
+  async selectAssigneeForChannel(
     organizationId: string,
     channel: LeadIntakeChannel | null | undefined,
     projectId?: string | null,
   ): Promise<string | null> {
-    return allocationPoolFor(channel) === LeadAllocationPool.MANAGER
-      ? this.selectManagerAssignee(organizationId)
-      : this.selectAssignee(organizationId, projectId);
+    if (allocationPoolFor(channel) !== LeadAllocationPool.MANAGER) {
+      return this.selectAssignee(organizationId, projectId);
+    }
+    return (await this.allocateToManager(organizationId, projectId ?? null, channel as LeadIntakeChannel)).assigneeId;
   }
 
   /**
@@ -421,6 +521,25 @@ export class LeadAllocationService {
       orderBy: { presalesId: 'asc' },
     });
     return assignments.map((a: { presalesId: string }) => a.presalesId);
+  }
+
+  // The project_managers table also holds team members a Manager has
+  // categorized under a project, hence the role filter.
+  private async getProjectManagerPool(organizationId: string, projectId: string): Promise<string[]> {
+    const assignments = await this.prisma.projectManager.findMany({
+      where: {
+        projectId,
+        manager: {
+          organizationId,
+          isActive: true,
+          isDeleted: false,
+          role: UserRole.MANAGER,
+        },
+      },
+      select: { managerId: true },
+      orderBy: { managerId: 'asc' },
+    });
+    return assignments.map((a: { managerId: string }) => a.managerId);
   }
 
   /**

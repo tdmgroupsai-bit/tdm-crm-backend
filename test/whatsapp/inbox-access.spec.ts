@@ -76,7 +76,7 @@ function setup() {
 
   return {
     messaging: new WhatsAppMessagingService(prisma as never, {} as never, {} as never, {} as never),
-    leads: new LeadsService(prisma as never, {} as never, {} as never, {} as never),
+    leads: new LeadsService(prisma as never, {} as never, {} as never, {} as never, {} as never),
   };
 }
 

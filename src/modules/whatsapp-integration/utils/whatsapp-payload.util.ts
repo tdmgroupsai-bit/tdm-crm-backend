@@ -10,11 +10,24 @@ export interface MetaMedia {
   filename?: string;
 }
 
+// Attached to the first message someone sends after tapping a
+// Click-to-WhatsApp ad (or a boosted post) — never to later messages.
+export interface MetaReferral {
+  source_url?: string;
+  source_id?: string;
+  source_type?: 'ad' | 'post' | string;
+  headline?: string;
+  body?: string;
+  media_type?: string;
+  ctwa_clid?: string;
+}
+
 export interface MetaMessage {
   id: string;
   from: string;
   timestamp?: string;
   type: string;
+  referral?: MetaReferral;
   text?: { body: string };
   button?: { text?: string; payload?: string };
   interactive?: {
@@ -127,6 +140,29 @@ export function extractContent(message: MetaMessage): ExtractedContent {
       };
     }
   }
+}
+
+export interface AdReferral {
+  adId: string;
+  sourceType: string;
+  headline: string | null;
+  body: string | null;
+  sourceUrl: string | null;
+}
+
+/** The ad a message came from, or null — a referral with no source id can't be told apart from any other. */
+export function extractAdReferral(message: MetaMessage): AdReferral | null {
+  const referral = message.referral;
+  const adId = typeof referral?.source_id === 'string' ? referral.source_id.trim() : '';
+  if (!referral || !adId) return null;
+
+  return {
+    adId,
+    sourceType: referral.source_type?.trim() || 'ad',
+    headline: referral.headline?.trim() || null,
+    body: referral.body?.trim() || null,
+    sourceUrl: referral.source_url?.trim() || null,
+  };
 }
 
 /** One-line description of a webhook POST for the event log and the debug console filters. */

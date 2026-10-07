@@ -126,6 +126,7 @@ export class ProjectsService {
       rateListDate: toDate(dto.rateListDate),
       description: dto.description,
       activePlatforms: dto.activePlatforms,
+      whatsappKeywords: dto.whatsappKeywords,
       isActive: dto.isActive,
     };
   }
@@ -328,8 +329,11 @@ export class ProjectsService {
     this.assertAdmin(actor);
     await this.getOrgScopedProject(actor, projectId);
 
+    // project_managers also holds team members a Manager has categorized
+    // under the project; only actual Managers belong in this list (and in
+    // the project's lead rotation).
     return this.prisma.projectManager.findMany({
-      where: { projectId },
+      where: { projectId, manager: { role: UserRole.MANAGER, isDeleted: false } },
       include: {
         manager: {
           select: { id: true, email: true, firstName: true, lastName: true, isActive: true },

@@ -12,6 +12,7 @@ import {
   IsPositive,
   IsString,
   Max,
+  MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -23,6 +24,21 @@ const MAX_AREA = 10_000_000; // sq.ft
 const MAX_BUDGET = 10_000_000_000_000; // ₹
 
 export const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
+
+/** Trims each keyword and drops blanks and repeats ("GV Plots" / "gv plots"); anything not a list is left for validation. */
+const cleanKeywords = ({ value }: { value: unknown }) => {
+  if (!Array.isArray(value) || !value.every((v) => typeof v === 'string')) return value;
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const raw of value as string[]) {
+    const keyword = raw.trim();
+    const key = keyword.toLowerCase();
+    if (keyword === '' || seen.has(key)) continue;
+    seen.add(key);
+    cleaned.push(keyword);
+  }
+  return cleaned;
+};
 
 export class PlotSizeDto {
   @ApiProperty({ example: 850, description: 'Plot area in sq.ft' })
@@ -216,6 +232,23 @@ export class ProjectFieldsDto {
   @IsArray()
   @IsEnum(LeadSource, { each: true })
   activePlatforms?: LeadSource[];
+
+  @ApiProperty({
+    type: [String],
+    required: false,
+    example: ['green valley', 'GV plots'],
+    description:
+      'Words that mark an enquiry as being about this project, on top of the project name — matched against a new ' +
+      'WhatsApp lead\'s first message and the ad it came from, and against what a portal/ad-platform lead says. ' +
+      'Replaces the whole list.',
+  })
+  @IsOptional()
+  @Transform(cleanKeywords)
+  @IsArray()
+  @ArrayMaxSize(30)
+  @IsString({ each: true })
+  @MaxLength(60, { each: true })
+  whatsappKeywords?: string[];
 
   @ApiProperty({ required: false, default: true })
   @IsOptional()

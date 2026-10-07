@@ -13,9 +13,10 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { IncomingLeadWebhookDto } from '../dto/incoming-lead-webhook.dto';
-import { LeadAllocationService } from './lead-allocation.service';
+import { LeadAllocationService, projectTeamActionNeeded } from './lead-allocation.service';
 import { formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
 import { LeadNotificationsService } from './lead-notifications.service';
+import { LeadProjectMatcherService } from './lead-project-matcher.service';
 
 // Without these there's no one to call back, so the lead can't be saved.
 const REQUIRED_FIELDS: (keyof IncomingLeadWebhookDto)[] = ['fullName', 'phone'];
@@ -62,6 +63,7 @@ export class LeadsWebhookService {
     private readonly allocationService: LeadAllocationService,
     private readonly dedupService: LeadDedupService,
     private readonly leadNotifications: LeadNotificationsService,
+    private readonly projectMatcher: LeadProjectMatcherService,
   ) {}
 
   async findByToken(token: string): Promise<PlatformIntegration | null> {
@@ -176,24 +178,23 @@ export class LeadsWebhookService {
       return { status: 'duplicate' as const, leadId: lead.id, matchedBy: 'phone' as const, reopened, source, ...warnings };
     }
 
-    // Try to resolve projectName to an actual Project row. Falls
-    // back to storing it as free text in propertyInterest when there
-    // is no clean match — never blocks lead creation either way.
-    let projectId: string | undefined;
-    if (payload.projectName) {
-      const project = await this.prisma.project.findFirst({
-        where: {
-          organizationId: integration.organizationId,
-          name: { equals: payload.projectName, mode: 'insensitive' },
-        },
-      });
-      projectId = project?.id;
-    }
+    // Work out which project the lead is about, from the platform's project
+    // name or anything else it says (see LeadProjectMatcherService). With
+    // no match the project name stays as free text in propertyInterest —
+    // never blocks lead creation either way.
+    const project = await this.projectMatcher.matchPlatformLead(integration.organizationId, payload);
+    const projectId = project?.id;
 
     // A lead from a portal/ad platform is a hot lead: it goes straight to a
-    // Manager (round robin across all of them), who handles its follow-up
-    // themselves instead of passing it to presales.
-    const assignedToId = await this.allocationService.selectManagerAssignee(integration.organizationId);
+    // Manager, who handles its follow-up themselves instead of passing it to
+    // presales — one of its project's Managers when the organization routes
+    // platform leads project-wise, otherwise round robin across all of them.
+    const allocation = await this.allocationService.allocateToManager(
+      integration.organizationId,
+      projectId ?? null,
+      LeadIntakeChannel.PLATFORM,
+    );
+    const assignedToId = allocation.assigneeId;
 
     const lead = await this.prisma.lead.create({
       data: {
@@ -230,18 +231,25 @@ export class LeadsWebhookService {
         type: LeadActivityType.CREATED,
         description: `Hot lead ingested via webhook from ${formatSourceLabel(source)}${
           source !== integration.platform ? ` (through the ${formatSourceLabel(integration.platform)} integration)` : ''
-        }${assignedToId ? ' and auto-assigned to a manager' : ''}`,
+        }${project ? ` for project ${project.name}` : ''}${assignedToId ? ' and auto-assigned to a manager' : ''}`,
         metadata: {
           assignedToId,
           source,
           integrationPlatform: integration.platform,
           projectId: projectId ?? null,
+          projectMatchedBy: project?.matchedBy ?? null,
+          allocation: allocation.outcome,
           intakeChannel: LeadIntakeChannel.PLATFORM,
         },
       },
     });
 
-    await this.leadNotifications.notifyCaptured(lead, formatSourceLabel(source));
+    await this.leadNotifications.notifyCaptured(
+      lead,
+      formatSourceLabel(source),
+      null,
+      project ? projectTeamActionNeeded(allocation, project.name) : null,
+    );
     await this.leadNotifications.notifyAssigned(lead, {
       how: `a hot lead from ${formatSourceLabel(source)} — follow it up yourself`,
     });
