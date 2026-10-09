@@ -83,10 +83,17 @@ export interface TeamSplitTeam {
   members: { id: string; name: string }[];
 }
 
+/** The Managers an Excel upload was shared with, and whether each one's part is spread across their presales team too. */
+export interface UploadManagerPick {
+  ids: string[];
+  withTeams: boolean;
+}
+
 /**
- * Hands out assignees for one Excel upload: every Manager's presales team
- * gets an equal share of the leads whatever its size, and within a team
- * the leads rotate across its members.
+ * Hands out assignees for one Excel upload: every team gets an equal share
+ * of the leads whatever its size, and within a team the leads rotate across
+ * its members. A team is a Manager's presales, the Manager with their
+ * presales, or the Manager alone — see createTeamSplitter.
  */
 export class TeamSplitter {
   private turn = 0;
@@ -297,40 +304,46 @@ export class LeadAllocationService {
   }
 
   /**
-   * Builds the splitter for one Excel upload. Teams are the Managers'
-   * active presales; anyone absent or on leave today is left out, and a
-   * team with no one available sits this upload out. Project-wise mode and
-   * AutoPilot don't apply — the Admin asked for these leads to be shared.
+   * Builds the splitter for one Excel upload. Anyone absent or on leave
+   * today is left out, and a team with no one available sits this upload
+   * out. Project-wise mode and AutoPilot don't apply — the uploader asked
+   * for these leads to be shared.
    *
    * Teams — and members within a team — that have received the fewest
    * uploaded leads so far go first, so shares stay even across uploads too,
    * not just within one file.
    *
-   * @param managerIds A Manager's upload: only these Managers' teams (their
-   *   own plus the collaborators they picked) share the sheet. Omitted for an
-   *   Admin's upload, which every team shares.
+   * @param managers The Managers the uploader picked: each gets an equal
+   *   share, kept to themselves or (`withTeams`) rotated across themselves
+   *   and their active presales. Omitted when the sheet goes to everyone —
+   *   then the teams are every Manager's active presales.
    */
-  async createTeamSplitter(organizationId: string, managerIds?: string[]): Promise<TeamSplitter> {
-    const presales = await this.prisma.user.findMany({
+  async createTeamSplitter(organizationId: string, managers?: UploadManagerPick): Promise<TeamSplitter> {
+    const people = await this.prisma.user.findMany({
       where: {
         organizationId,
-        role: UserRole.PRESALES,
         isActive: true,
         isDeleted: false,
-        ...(managerIds ? { managerId: { in: managerIds } } : {}),
+        OR: !managers
+          ? [{ role: UserRole.PRESALES }]
+          : [
+              { role: UserRole.MANAGER, id: { in: managers.ids } },
+              ...(managers.withTeams ? [{ role: UserRole.PRESALES, managerId: { in: managers.ids } }] : []),
+            ],
       },
       select: {
         id: true,
         firstName: true,
         lastName: true,
+        role: true,
         managerId: true,
         manager: { select: { firstName: true, lastName: true } },
       },
       orderBy: { id: 'asc' },
     });
 
-    const unavailable = await this.getUnavailableUserIds(presales.map((p) => p.id));
-    const available = presales.filter((p) => !unavailable.has(p.id));
+    const unavailable = await this.getUnavailableUserIds(people.map((p) => p.id));
+    const available = people.filter((p) => !unavailable.has(p.id));
     if (available.length === 0) return new TeamSplitter([]);
 
     const uploadedSoFar = await this.prisma.lead.groupBy({
@@ -345,19 +358,23 @@ export class LeadAllocationService {
     const countByUser = new Map(uploadedSoFar.map((c) => [c.assignedToId as string, c._count._all]));
     const countOf = (id: string) => countByUser.get(id) ?? 0;
 
-    // Presales without a manager still get leads, as a team of their own.
+    // A picked Manager belongs to their own team. Presales without a manager
+    // still get leads, as a team of their own.
     const teamsByManager = new Map<string | null, TeamSplitTeam>();
     for (const p of available) {
-      let team = teamsByManager.get(p.managerId);
+      const name = `${p.firstName} ${p.lastName}`;
+      const isManager = p.role === UserRole.MANAGER;
+      const managerId = isManager ? p.id : p.managerId;
+      let team = teamsByManager.get(managerId);
       if (!team) {
         team = {
-          managerId: p.managerId,
-          managerName: p.manager ? `${p.manager.firstName} ${p.manager.lastName}` : null,
+          managerId,
+          managerName: isManager ? name : p.manager ? `${p.manager.firstName} ${p.manager.lastName}` : null,
           members: [],
         };
-        teamsByManager.set(p.managerId, team);
+        teamsByManager.set(managerId, team);
       }
-      team.members.push({ id: p.id, name: `${p.firstName} ${p.lastName}` });
+      team.members.push({ id: p.id, name });
     }
 
     const teams = [...teamsByManager.values()];

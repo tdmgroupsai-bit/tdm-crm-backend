@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { Lead, LeadIntakeChannel, NotificationType, UserRole } from '@prisma/client';
+import { Lead, LeadImportAllocationMode, LeadIntakeChannel, NotificationType, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { formatLeadNumber } from './lead-dedup.service';
 
@@ -12,7 +12,10 @@ export interface LeadAssignmentContext {
   reassigned?: boolean;
 }
 
-/** How many of an Excel upload's leads one presales member received. */
+/**
+ * How many of an Excel upload's leads one person received — a presales
+ * member, or a Manager (then `managerId` is their own id).
+ */
 export interface BulkAllocationRow {
   userId: string;
   name: string;
@@ -24,8 +27,9 @@ export interface BulkAllocationRow {
 export interface BulkUploadSummary {
   organizationId: string;
   uploader: { id: string; name: string; role: UserRole };
-  /** Managers a Manager's upload was shared with — empty for an Admin's. */
-  collaboratorNames: string[];
+  allocationMode: LeadImportAllocationMode;
+  /** The Managers picked to share the upload — empty when it went to every team. */
+  managerNames: string[];
   fileName: string;
   createdCount: number;
   allocation: BulkAllocationRow[];
@@ -341,15 +345,16 @@ export class LeadNotificationsService {
 
   /**
    * One summary per person for an Excel upload, rather than one
-   * notification per lead: each presales member hears how many leads they
-   * got, each Manager how many went to their team, and the Admins (other
-   * than the uploader) that the upload happened. The uploader already saw
-   * all of this on their own screen, so they get nothing.
+   * notification per lead: everyone who received leads hears how many they
+   * got, each Manager how many went to their team members, and the Admins
+   * (other than the uploader) that the upload happened. The uploader already
+   * saw all of this on their own screen, so they get nothing.
    */
   async notifyBulkUpload({
     organizationId,
     uploader,
-    collaboratorNames,
+    allocationMode,
+    managerNames,
     fileName,
     createdCount,
     allocation,
@@ -373,9 +378,10 @@ export class LeadNotificationsService {
         message: `${providedBy}.`,
       }));
 
+      // A Manager's own share was covered just above — this is about their team members'.
       const teams = new Map<string, BulkAllocationRow[]>();
       for (const row of allocation) {
-        if (!row.managerId || row.managerId === uploader.id) continue;
+        if (!row.managerId || row.managerId === uploader.id || row.managerId === row.userId) continue;
         teams.set(row.managerId, [...(teams.get(row.managerId) ?? []), row]);
       }
       for (const [managerId, rows] of teams) {
@@ -395,6 +401,17 @@ export class LeadNotificationsService {
       });
       const assigned = allocation.reduce((sum, r) => sum + r.count, 0);
       const teamCount = new Set(allocation.map((r) => r.managerId)).size;
+      const sharedAcross = {
+        ALL_TEAMS: plural(teamCount, 'presales team'),
+        MANAGERS_AND_TEAMS: plural(teamCount, 'team'),
+        MANAGERS_ONLY: plural(teamCount, 'manager'),
+      }[allocationMode];
+      const picked =
+        managerNames.length > 0
+          ? `. Managers picked: ${managerNames.join(', ')} — ${
+              allocationMode === LeadImportAllocationMode.MANAGERS_ONLY ? 'managers only' : 'with their teams'
+            }`
+          : '';
       for (const { id } of admins) {
         data.push({
           organizationId,
@@ -402,10 +419,8 @@ export class LeadNotificationsService {
           type: NotificationType.LEAD_CAPTURED,
           title: `${plural(createdCount, 'lead')} uploaded by ${uploaderRole} ${uploader.name}`,
           message: `From ${fileName} — ${
-            assigned > 0 ? `${assigned} shared across ${plural(teamCount, 'presales team')}` : 'none could be assigned yet'
-          }${assigned > 0 && assigned < createdCount ? `, ${createdCount - assigned} left unassigned` : ''}${
-            collaboratorNames.length > 0 ? `. Collaborators: ${collaboratorNames.join(', ')}` : ''
-          }.`,
+            assigned > 0 ? `${assigned} shared across ${sharedAcross}` : 'none could be assigned yet'
+          }${assigned > 0 && assigned < createdCount ? `, ${createdCount - assigned} left unassigned` : ''}${picked}.`,
         });
       }
 

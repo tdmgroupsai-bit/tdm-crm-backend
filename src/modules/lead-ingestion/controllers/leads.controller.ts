@@ -20,7 +20,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiBody, ApiConsumes, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
 import type { Response } from 'express';
-import { LeadSource, LeadStatus, UserRole } from '@prisma/client';
+import { LeadImportAllocationMode, LeadSource, LeadStatus, UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { Roles } from '../../../common/decorators/roles.decorator';
@@ -69,7 +69,8 @@ export class LeadsController {
       type: 'object',
       properties: {
         file: { type: 'string', format: 'binary' },
-        collaboratorIds: { type: 'array', items: { type: 'string' } },
+        allocationMode: { type: 'string', enum: Object.values(LeadImportAllocationMode) },
+        managerIds: { type: 'array', items: { type: 'string' } },
       },
     },
   })
@@ -77,16 +78,17 @@ export class LeadsController {
     summary: 'Upload leads from an Excel (.xlsx) or CSV sheet (Admin or Manager)',
     description:
       'The file is checked immediately and kept for the Admin to download; its rows are then imported in the ' +
-      "background. An Admin's upload is shared equally across every Manager's presales team; a Manager's across " +
-      'their own team plus the teams of the Managers named in `collaboratorIds`. Poll GET /leads/imports/:id for ' +
-      'progress and the per-row outcome.',
+      "background. `allocationMode` says who gets the leads: every Manager's presales team (ALL_TEAMS), or the " +
+      'Managers named in `managerIds` — each an equal share, kept to themselves (MANAGERS_ONLY) or spread across ' +
+      'themselves and their presales team (MANAGERS_AND_TEAMS). Poll GET /leads/imports/:id for progress and the ' +
+      'per-row outcome.',
   })
   importLeads(
     @CurrentUser() actor: AuthenticatedUser,
     @UploadedFile() file: Express.Multer.File | undefined,
     @Body() dto: ImportLeadsDto,
   ) {
-    return this.leadImportService.startImport(actor, file, dto.collaboratorIds);
+    return this.leadImportService.startImport(actor, file, dto);
   }
 
   @Get('import/template')
@@ -105,7 +107,7 @@ export class LeadsController {
   @Roles(UserRole.ADMIN)
   @ApiBearerAuth('access-token')
   @ApiOperation({
-    summary: 'Every uploaded lead sheet, newest first — who uploaded it, when, its collaborators and outcome (Admin only)',
+    summary: 'Every uploaded lead sheet, newest first — who uploaded it, when, who it was shared with and its outcome (Admin only)',
   })
   listImports(@CurrentUser() actor: AuthenticatedUser, @Query() query: LeadImportQueryDto) {
     return this.leadImportService.listBatches(actor, query.page, query.pageSize);
