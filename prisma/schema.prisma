@@ -288,6 +288,16 @@ enum LeadImportStatus {
   FAILED
 }
 
+// Who the uploader chose to share a lead sheet with.
+//  ALL_TEAMS           every Manager's presales team
+//  MANAGERS_AND_TEAMS  the picked Managers, each sharing their part with their presales team
+//  MANAGERS_ONLY       the picked Managers themselves
+enum LeadImportAllocationMode {
+  ALL_TEAMS
+  MANAGERS_AND_TEAMS
+  MANAGERS_ONLY
+}
+
 enum AttendanceStatus {
   PRESENT
   HALF_DAY
@@ -801,9 +811,16 @@ model LeadImportBatch {
   fileMimeType   String?
   fileSizeBytes  Int?
 
+  // Null for uploads made before the uploader could choose: an Admin's went
+  // to every team, a Manager's to their own presales team plus their
+  // collaborators'.
+  allocationMode LeadImportAllocationMode?
+
   leads         Lead[]
-  // Managers whose teams the uploading Manager chose to share this sheet
-  // with, on top of their own team. Always empty for an Admin's upload.
+  // The Managers picked to share this sheet (allocationMode MANAGERS_*) —
+  // the uploader too, if they picked themselves. On uploads without an
+  // allocationMode: the other Managers a Manager shared it with, on top of
+  // their own team.
   collaborators LeadImportCollaborator[]
 
   createdAt   DateTime  @default(now())
