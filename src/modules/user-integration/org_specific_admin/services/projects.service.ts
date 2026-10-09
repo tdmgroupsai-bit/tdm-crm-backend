@@ -228,7 +228,7 @@ export class ProjectsService {
       throw new BadRequestException('Choose a brochure file to upload');
     }
     if (file.size > MAX_BROCHURE_BYTES) {
-      throw new BadRequestException('The brochure must be 25 MB or smaller');
+      throw new BadRequestException('The brochure must be 50 MB or smaller');
     }
     const type = this.brochureStorage.detectType(file.buffer);
     if (!type) {

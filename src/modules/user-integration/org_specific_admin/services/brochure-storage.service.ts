@@ -5,7 +5,7 @@ import { createReadStream, ReadStream } from 'fs';
 import { mkdir, stat, unlink, writeFile } from 'fs/promises';
 import { join, resolve } from 'path';
 
-export const MAX_BROCHURE_BYTES = 25 * 1024 * 1024;
+export const MAX_BROCHURE_BYTES = 50 * 1024 * 1024;
 
 export interface BrochureType {
   mimeType: string;

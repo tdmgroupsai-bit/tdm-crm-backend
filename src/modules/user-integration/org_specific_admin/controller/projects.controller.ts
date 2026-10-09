@@ -58,7 +58,7 @@ export class ProjectsController {
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_BROCHURE_BYTES, files: 1 } }))
   @ApiConsumes('multipart/form-data')
   @ApiBody({ schema: { type: 'object', properties: { file: { type: 'string', format: 'binary' } } } })
-  @ApiOperation({ summary: 'Upload or replace the project brochure — PDF, JPG, PNG or WEBP, up to 25 MB' })
+  @ApiOperation({ summary: 'Upload or replace the project brochure — PDF, JPG, PNG or WEBP, up to 50 MB' })
   uploadBrochure(
     @CurrentUser() actor: AuthenticatedUser,
     @Param('id') id: string,

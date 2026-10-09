@@ -222,9 +222,9 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
 
-        # Project brochures can be up to 25 MB and lead sheets up to 10 MB;
+        # Project brochures can be up to 50 MB and lead sheets up to 10 MB;
         # Nginx rejects bodies over 1 MB by default.
-        client_max_body_size 30m;
+        client_max_body_size 60m;
     }
 
     # Optional: basic protection for the auth + webhook surface.
