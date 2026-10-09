@@ -405,6 +405,7 @@ export class LeadNotificationsService {
         ALL_TEAMS: plural(teamCount, 'presales team'),
         MANAGERS_AND_TEAMS: plural(teamCount, 'team'),
         MANAGERS_ONLY: plural(teamCount, 'manager'),
+        CUSTOM: `${allocation.length} ${allocation.length === 1 ? 'person' : 'people'} as a custom split`,
       }[allocationMode];
       const picked =
         managerNames.length > 0

@@ -83,6 +83,18 @@ export interface TeamSplitTeam {
   members: { id: string; name: string }[];
 }
 
+/** Who one uploaded lead goes to, and the team that puts them in (their Manager's, or their own if they are one). */
+export interface UploadAssignee {
+  userId: string;
+  name: string;
+  team: TeamSplitTeam;
+}
+
+/** Hands out the assignees for one Excel upload, lead by lead. */
+export interface UploadSplitter {
+  next(): UploadAssignee | null;
+}
+
 /** The Managers an Excel upload was shared with, and whether each one's part is spread across their presales team too. */
 export interface UploadManagerPick {
   ids: string[];
@@ -95,7 +107,7 @@ export interface UploadManagerPick {
  * its members. A team is a Manager's presales, the Manager with their
  * presales, or the Manager alone — see createTeamSplitter.
  */
-export class TeamSplitter {
+export class TeamSplitter implements UploadSplitter {
   private turn = 0;
   private readonly memberTurn: number[];
 
@@ -104,12 +116,49 @@ export class TeamSplitter {
   }
 
   /** The next lead's assignee, or null when there's no one to hand leads to. */
-  next(): { userId: string; name: string; team: TeamSplitTeam } | null {
+  next(): UploadAssignee | null {
     if (this.teams.length === 0) return null;
     const teamIndex = this.turn++ % this.teams.length;
     const team = this.teams[teamIndex];
     const member = team.members[this.memberTurn[teamIndex]++ % team.members.length];
     return { userId: member.id, name: member.name, team };
+  }
+}
+
+/** One person's part of a custom split: how many of the sheet's leads they get. */
+export interface UploadQuota extends UploadAssignee {
+  count: number;
+}
+
+/**
+ * Hands out an Excel upload's leads by the numbers the uploader gave each
+ * person. Whoever is furthest behind their number goes next, so everyone's
+ * leads come from across the whole sheet, and a sheet that turns out short
+ * (duplicates, unreadable rows) leaves everyone short in proportion rather
+ * than the last person empty-handed.
+ */
+export class QuotaSplitter implements UploadSplitter {
+  private readonly given: number[];
+
+  constructor(private readonly quotas: UploadQuota[]) {
+    this.given = quotas.map(() => 0);
+  }
+
+  /** The next lead's assignee, or null once everyone has their number. */
+  next(): UploadAssignee | null {
+    let pick = -1;
+    let leastFilled = 1;
+    this.quotas.forEach((quota, i) => {
+      const filled = this.given[i] / quota.count;
+      if (filled < leastFilled) {
+        leastFilled = filled;
+        pick = i;
+      }
+    });
+    if (pick < 0) return null;
+    this.given[pick]++;
+    const { userId, name, team } = this.quotas[pick];
+    return { userId, name, team };
   }
 }
 

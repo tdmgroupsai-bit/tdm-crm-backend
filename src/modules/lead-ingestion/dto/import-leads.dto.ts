@@ -1,6 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { ArrayMaxSize, IsArray, IsEnum, IsOptional, IsString } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsEnum, IsOptional, IsString, MaxLength } from 'class-validator';
 import { LeadImportAllocationMode } from '@prisma/client';
 
 // Multipart sends one id as a plain string and repeats as an array; a JSON array string is accepted too.
@@ -25,6 +25,7 @@ export class ImportLeadsDto {
     description:
       'Who gets the sheet’s leads. ALL_TEAMS: every Manager’s presales team. MANAGERS_AND_TEAMS: the Managers in ' +
       '`managerIds`, each sharing their part with their presales team. MANAGERS_ONLY: those Managers themselves. ' +
+      'CUSTOM: the people and numbers in `customAllocations`. ' +
       'Left out, an Admin’s upload is ALL_TEAMS and a Manager’s MANAGERS_AND_TEAMS for themselves.',
   })
   @IsOptional()
@@ -44,6 +45,19 @@ export class ImportLeadsDto {
   @ArrayMaxSize(50)
   @IsString({ each: true })
   managerIds?: string[];
+
+  @ApiProperty({
+    required: false,
+    example: '[{"userId":"…","count":200},{"userId":"…","count":300}]',
+    description:
+      'Required for CUSTOM, not allowed otherwise: a JSON array saying how many of the sheet’s leads each person ' +
+      'gets. An Admin may name any Manager or team member; a Manager themselves, their own team or another Manager. ' +
+      'The numbers can’t add up to more than the sheet has rows.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(20000)
+  customAllocations?: string;
 
   @ApiProperty({
     required: false,

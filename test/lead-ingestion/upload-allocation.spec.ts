@@ -1,8 +1,8 @@
 import 'reflect-metadata';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { BadRequestException, ValidationPipe } from '@nestjs/common';
-import { LeadAllocationService, UploadManagerPick } from '../../src/modules/lead-ingestion/services/lead-allocation.service';
+import { BadRequestException, ForbiddenException, ValidationPipe } from '@nestjs/common';
+import { LeadAllocationService, QuotaSplitter, UploadManagerPick, UploadQuota } from '../../src/modules/lead-ingestion/services/lead-allocation.service';
 import { LeadImportService } from '../../src/modules/lead-ingestion/services/lead-import.service';
 import { LeadNotificationsService } from '../../src/modules/lead-ingestion/services/lead-notifications.service';
 import { ImportLeadsDto } from '../../src/modules/lead-ingestion/dto/import-leads.dto';
@@ -257,5 +257,93 @@ describe('telling people about an upload', () => {
 
     assert.deepEqual(sent.map((n) => n.to), ['m-a', 'admin']);
     assert.match(sent[1].message, /5 shared across 1 manager\. Managers picked: m-a X — managers only\.$/);
+  });
+});
+
+describe('a custom split', () => {
+  const ADMIN = { userId: 'admin', organizationId: 'org-1', role: 'ADMIN' };
+  const MANAGER = { userId: 'm-a', organizationId: 'org-1', role: 'MANAGER' };
+  const service = new LeadImportService(new FakePrisma() as never, null as never, null as never, null as never, null as never);
+  const resolve = (actor: Row, customAllocations: unknown, extra: Row = {}) =>
+    (service as any).resolveAllocation(actor, {
+      allocationMode: 'CUSTOM',
+      customAllocations: typeof customAllocations === 'string' ? customAllocations : JSON.stringify(customAllocations),
+      ...extra,
+    });
+  const handOut = (quotas: UploadQuota[], leads: number) => {
+    const splitter = new QuotaSplitter(quotas);
+    const tally: Record<string, number> = {};
+    for (let i = 0; i < leads; i++) {
+      const assignee = splitter.next();
+      if (!assignee) break;
+      tally[assignee.userId] = (tally[assignee.userId] ?? 0) + 1;
+    }
+    return tally;
+  };
+  const quota = (userId: string, count: number): UploadQuota => ({
+    userId,
+    name: userId,
+    count,
+    team: { managerId: null, managerName: null, members: [] },
+  });
+
+  it('gives everyone exactly their number and stops there', () => {
+    const quotas = [quota('x', 200), quota('y', 300), quota('z', 1)];
+    assert.deepEqual(handOut(quotas, 1000), { x: 200, y: 300, z: 1 });
+  });
+
+  it('leaves everyone short in proportion when the sheet runs out early', () => {
+    assert.deepEqual(handOut([quota('x', 200), quota('y', 300)], 250), { x: 100, y: 150 });
+  });
+
+  it('names each person with the team they belong to, in the order given', async () => {
+    const { mode, managers, quotas } = await resolve(ADMIN, [
+      { userId: 'b1', count: 300 },
+      { userId: 'm-a', count: 200 },
+      { userId: 'b-agent', count: 5 },
+    ]);
+
+    assert.equal(mode, 'CUSTOM');
+    assert.deepEqual(managers, []);
+    assert.deepEqual(
+      quotas.map((q: UploadQuota) => [q.userId, q.count, q.team.managerId, q.team.managerName]),
+      [
+        ['b1', 300, 'm-b', 'm-b X'],
+        ['m-a', 200, 'm-a', 'm-a X'],
+        ['b-agent', 5, 'm-b', 'm-b X'],
+      ],
+    );
+  });
+
+  it('lets a Manager name themselves, their own team and other Managers — not another team’s members', async () => {
+    const { quotas } = await resolve(MANAGER, [
+      { userId: 'm-a', count: 1 },
+      { userId: 'a1', count: 2 },
+      { userId: 'm-b', count: 3 },
+    ]);
+    assert.equal(quotas.length, 3);
+
+    await assert.rejects(resolve(MANAGER, [{ userId: 'b1', count: 1 }]), ForbiddenException);
+  });
+
+  it('rejects a split that does not add up', async () => {
+    const rejected = (allocations: unknown, message: RegExp, extra?: Row) =>
+      assert.rejects(resolve(ADMIN, allocations, extra), (error: unknown) => error instanceof BadRequestException && message.test(error.message));
+
+    await rejected('not json', /at least one person/);
+    await rejected([], /at least one person/);
+    await rejected([{ userId: 'a1', count: 0 }], /whole number of leads/);
+    await rejected([{ userId: 'a1', count: 2.5 }], /whole number of leads/);
+    await rejected([{ userId: 'a1', count: '5' }], /whole number of leads/);
+    await rejected([{ count: 5 }], /whole number of leads/);
+    await rejected([{ userId: 'a1', count: 1 }, { userId: 'a1', count: 2 }], /only be listed once/);
+    await rejected([{ userId: 'a1', count: 1 }], /not managerIds/, { managerIds: ['m-a'] });
+    for (const id of ['admin', 'm-gone', 'm-other-org', 'nobody']) {
+      await rejected([{ userId: id, count: 1 }], /aren’t active managers or team members/);
+    }
+    await assert.rejects(
+      (service as any).resolveAllocation(ADMIN, { allocationMode: 'ALL_TEAMS', customAllocations: '[]' }),
+      /only goes with the CUSTOM/,
+    );
   });
 });

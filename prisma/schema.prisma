@@ -292,10 +292,12 @@ enum LeadImportStatus {
 //  ALL_TEAMS           every Manager's presales team
 //  MANAGERS_AND_TEAMS  the picked Managers, each sharing their part with their presales team
 //  MANAGERS_ONLY       the picked Managers themselves
+//  CUSTOM              people the uploader named, each with their own number of leads
 enum LeadImportAllocationMode {
   ALL_TEAMS
   MANAGERS_AND_TEAMS
   MANAGERS_ONLY
+  CUSTOM
 }
 
 enum AttendanceStatus {

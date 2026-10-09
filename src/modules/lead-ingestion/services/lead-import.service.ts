@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { extname } from 'path';
 import { Readable } from 'stream';
 import { Workbook, Worksheet } from 'exceljs';
@@ -15,7 +15,8 @@ import {
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { uploadedFileName } from '../../../common/utils/upload.util';
-import { LeadAllocationService } from './lead-allocation.service';
+import { INDIVIDUAL_CONTRIBUTOR_ROLES } from '../../../common/utils/lead-scope.util';
+import { LeadAllocationService, QuotaSplitter, UploadQuota, UploadSplitter } from './lead-allocation.service';
 import { LeadImportStorageService, SHEET_MIME_TYPES } from './lead-import-storage.service';
 import { alternatePhoneFields, formatLeadNumber, formatSourceLabel, LeadDedupService, normalizePhones } from './lead-dedup.service';
 import { BulkAllocationRow, LeadNotificationsService } from './lead-notifications.service';
@@ -106,6 +107,8 @@ function uploaderLabel(role: UserRole, name: string): string {
 export interface ImportAllocationRequest {
   allocationMode?: LeadImportAllocationMode;
   managerIds?: string[];
+  /** CUSTOM only: a JSON array of `{ userId, count }` — how many of the sheet's leads each person gets. */
+  customAllocations?: string;
   /** Older clients: the other Managers a Manager shares the sheet with, on top of themselves. */
   collaboratorIds?: string[];
 }
@@ -114,7 +117,12 @@ const NOBODY_AVAILABLE: Record<LeadImportAllocationMode, string> = {
   ALL_TEAMS: 'no presales team member was available',
   MANAGERS_AND_TEAMS: 'nobody in the picked managers’ teams was available',
   MANAGERS_ONLY: 'none of the picked managers was available',
+  CUSTOM: 'everyone already had the number of leads they were given',
 };
+
+const MAX_CUSTOM_RECIPIENTS = 200;
+// Phone numbers looked up per query when counting a sheet's duplicates.
+const DEDUP_LOOKUP_CHUNK = 1000;
 
 /**
  * "Upload leads from Excel", for Admins and Managers: the file is read and
@@ -124,9 +132,11 @@ const NOBODY_AVAILABLE: Record<LeadImportAllocationMode, string> = {
  * provided by the uploader — while the uploader's screen polls the batch for
  * progress.
  *
- * The uploader chooses who gets the leads: every Manager's presales team,
- * or specific Managers — each of whom gets an equal share, kept to
- * themselves or spread across themselves and their presales team.
+ * The uploader chooses who gets the leads: every Manager's presales team;
+ * specific Managers — each of whom gets an equal share, kept to themselves
+ * or spread across themselves and their presales team; or a custom split,
+ * naming people and how many leads each gets (the sheet is counted first —
+ * see previewImport — so they know what there is to give out).
  */
 @Injectable()
 export class LeadImportService implements OnModuleInit {
@@ -156,31 +166,82 @@ export class LeadImportService implements OnModuleInit {
     }
   }
 
+  /**
+   * Counts what a sheet holds before it's uploaded, so the uploader can
+   * decide who gets how many: rows that would become new leads, rows whose
+   * number is already in the CRM (or repeats an earlier row), and rows that
+   * can't be read. Nothing is saved.
+   */
+  async previewImport(actor: AuthenticatedUser, file: Express.Multer.File | undefined) {
+    const { buffer, fileName, ext } = this.checkFile(file);
+    const sheet = await this.parseFile(buffer, ext);
+    const projectIdByName = await this.projectIdsByName(actor.organizationId);
+
+    let invalidCount = 0;
+    let duplicateCount = 0;
+    const seen = new Set<string>();
+    const candidates: string[][] = [];
+    for (const row of sheet.rows) {
+      const { fields, error } = this.toLeadFields(row, projectIdByName);
+      if (error || !fields) {
+        invalidCount++;
+        continue;
+      }
+      const phoneKeys = normalizePhones([fields.phone, ...fields.alternatePhones]);
+      if (phoneKeys.some((key) => seen.has(key))) {
+        duplicateCount++;
+        continue;
+      }
+      phoneKeys.forEach((key) => seen.add(key));
+      candidates.push(phoneKeys);
+    }
+
+    const inCrm = new Set<string>();
+    const allKeys = [...seen];
+    for (let i = 0; i < allKeys.length; i += DEDUP_LOOKUP_CHUNK) {
+      const chunk = allKeys.slice(i, i + DEDUP_LOOKUP_CHUNK);
+      const existing = await this.prisma.lead.findMany({
+        where: {
+          organizationId: actor.organizationId,
+          OR: [{ phoneNormalized: { in: chunk } }, { alternatePhonesNormalized: { hasSome: chunk } }],
+        },
+        select: { phoneNormalized: true, alternatePhonesNormalized: true },
+      });
+      for (const lead of existing) {
+        if (lead.phoneNormalized) inCrm.add(lead.phoneNormalized);
+        lead.alternatePhonesNormalized.forEach((key) => inCrm.add(key));
+      }
+    }
+    const alreadyInCrm = candidates.filter((keys) => keys.some((key) => inCrm.has(key))).length;
+
+    return {
+      fileName,
+      totalRows: sheet.rows.length,
+      newLeadCount: candidates.length - alreadyInCrm,
+      duplicateCount: duplicateCount + alreadyInCrm,
+      invalidCount,
+      ignoredColumns: sheet.ignoredColumns,
+    };
+  }
+
   async startImport(actor: AuthenticatedUser, file: Express.Multer.File | undefined, request: ImportAllocationRequest = {}) {
-    if (!file) {
-      throw new BadRequestException('Choose an Excel (.xlsx) or CSV file to upload');
+    const { buffer, size, fileName, ext } = this.checkFile(file);
+    const { mode, managers, quotas } = await this.resolveAllocation(actor, request);
+    const sheet = await this.parseFile(buffer, ext);
+    if (quotas) {
+      const givenOut = quotas.reduce((sum, q) => sum + q.count, 0);
+      if (givenOut > sheet.rows.length) {
+        throw new BadRequestException(
+          `You gave out ${givenOut.toLocaleString('en-IN')} leads, but this sheet only has ${sheet.rows.length.toLocaleString('en-IN')}`,
+        );
+      }
     }
-    if (file.size > MAX_IMPORT_FILE_BYTES) {
-      throw new BadRequestException('This file is larger than 10 MB — split it into smaller files');
-    }
-
-    const fileName = uploadedFileName(file);
-    const ext = extname(fileName).toLowerCase();
-    if (ext === '.xls') {
-      throw new BadRequestException('Old-style .xls files can’t be read — open it in Excel, save it as .xlsx, then upload that');
-    }
-    if (ext !== '.xlsx' && ext !== '.csv') {
-      throw new BadRequestException('Upload an Excel (.xlsx) or CSV file');
-    }
-
-    const { mode, managers } = await this.resolveAllocation(actor, request);
-    const sheet = await this.parseFile(file.buffer, ext);
     const uploader = await this.prisma.user.findUniqueOrThrow({
       where: { id: actor.userId },
       select: { firstName: true, lastName: true },
     });
 
-    const storageKey = await this.storage.save(file.buffer, ext);
+    const storageKey = await this.storage.save(buffer, ext);
     let batch: BatchWithRelations;
     try {
       batch = await this.prisma.leadImportBatch.create({
@@ -192,7 +253,7 @@ export class LeadImportService implements OnModuleInit {
           ignoredColumns: sheet.ignoredColumns,
           fileStorageKey: storageKey,
           fileMimeType: SHEET_MIME_TYPES[ext],
-          fileSizeBytes: file.size,
+          fileSizeBytes: size,
           allocationMode: mode,
           collaborators: { create: managers.map((m) => ({ managerId: m.id })) },
         },
@@ -210,9 +271,35 @@ export class LeadImportService implements OnModuleInit {
       mode,
       managerIds: managers.map((m) => m.id),
       managerNames: managers.map((m) => `${m.firstName} ${m.lastName}`),
+      quotas,
     });
 
     return toBatchResponse(batch);
+  }
+
+  /** The upload's name and type, once it's known to be a sheet we can read. */
+  private checkFile(file: Express.Multer.File | undefined) {
+    if (!file) {
+      throw new BadRequestException('Choose an Excel (.xlsx) or CSV file to upload');
+    }
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      throw new BadRequestException('This file is larger than 10 MB — split it into smaller files');
+    }
+
+    const fileName = uploadedFileName(file);
+    const ext = extname(fileName).toLowerCase();
+    if (ext === '.xls') {
+      throw new BadRequestException('Old-style .xls files can’t be read — open it in Excel, save it as .xlsx, then upload that');
+    }
+    if (ext !== '.xlsx' && ext !== '.csv') {
+      throw new BadRequestException('Upload an Excel (.xlsx) or CSV file');
+    }
+    return { buffer: file.buffer, size: file.size, fileName, ext };
+  }
+
+  private async projectIdsByName(organizationId: string): Promise<Map<string, string>> {
+    const projects = await this.prisma.project.findMany({ where: { organizationId }, select: { id: true, name: true } });
+    return new Map(projects.map((p) => [p.name.trim().toLowerCase(), p.id]));
   }
 
   /** One upload's progress and outcome — a Manager can only follow their own uploads. */
@@ -291,10 +378,23 @@ export class LeadImportService implements OnModuleInit {
    */
   private async resolveAllocation(
     actor: AuthenticatedUser,
-    { allocationMode, managerIds, collaboratorIds = [] }: ImportAllocationRequest,
-  ) {
+    { allocationMode, managerIds, customAllocations, collaboratorIds = [] }: ImportAllocationRequest,
+  ): Promise<{
+    mode: LeadImportAllocationMode;
+    managers: { id: string; firstName: string; lastName: string }[];
+    quotas?: UploadQuota[];
+  }> {
     if (allocationMode && collaboratorIds.length > 0) {
       throw new BadRequestException('Send the picked managers as managerIds — collaboratorIds can’t be combined with allocationMode');
+    }
+    if (allocationMode === LeadImportAllocationMode.CUSTOM) {
+      if (managerIds?.length) {
+        throw new BadRequestException('A custom split names its people in customAllocations, not managerIds');
+      }
+      return { mode: allocationMode, managers: [], quotas: await this.resolveQuotas(actor, customAllocations) };
+    }
+    if (customAllocations) {
+      throw new BadRequestException('customAllocations only goes with the CUSTOM allocation mode');
     }
 
     const isManager = actor.role === UserRole.MANAGER;
@@ -328,6 +428,84 @@ export class LeadImportService implements OnModuleInit {
       throw new BadRequestException('One or more of the picked managers aren’t active managers in your organization');
     }
     return { mode, managers };
+  }
+
+  /**
+   * A custom split, as the upload form sends it: who gets how many leads.
+   * The same reach as assigning a lead by hand — an Admin can name any
+   * Manager or team member; a Manager themselves, their own team, or
+   * another Manager. Unlike the equal-share modes, people get their number
+   * even if they're absent today: the uploader named them.
+   */
+  private async resolveQuotas(actor: AuthenticatedUser, raw: string | undefined): Promise<UploadQuota[]> {
+    let entries: unknown;
+    try {
+      entries = JSON.parse(raw ?? '');
+    } catch {
+      entries = null;
+    }
+    if (!Array.isArray(entries) || entries.length === 0) {
+      throw new BadRequestException('Give at least one person a number of leads');
+    }
+    if (entries.length > MAX_CUSTOM_RECIPIENTS) {
+      throw new BadRequestException(`A sheet can be split between at most ${MAX_CUSTOM_RECIPIENTS} people`);
+    }
+
+    const countByUser = new Map<string, number>();
+    for (const entry of entries as { userId?: unknown; count?: unknown }[]) {
+      const { userId, count } = entry ?? {};
+      if (typeof userId !== 'string' || !userId || typeof count !== 'number' || !Number.isInteger(count) || count < 1) {
+        throw new BadRequestException('Each person needs a whole number of leads, 1 or more');
+      }
+      if (countByUser.has(userId)) {
+        throw new BadRequestException('Each person can only be listed once');
+      }
+      countByUser.set(userId, count);
+    }
+
+    const users = await this.prisma.user.findMany({
+      where: {
+        id: { in: [...countByUser.keys()] },
+        organizationId: actor.organizationId,
+        role: { in: [UserRole.MANAGER, ...INDIVIDUAL_CONTRIBUTOR_ROLES] },
+        isActive: true,
+        isDeleted: false,
+      },
+      select: {
+        id: true,
+        firstName: true,
+        lastName: true,
+        role: true,
+        managerId: true,
+        manager: { select: { firstName: true, lastName: true } },
+      },
+    });
+    if (users.length !== countByUser.size) {
+      throw new BadRequestException('One or more of the people picked aren’t active managers or team members in your organization');
+    }
+    if (
+      actor.role === UserRole.MANAGER &&
+      users.some((u) => u.id !== actor.userId && u.managerId !== actor.userId && u.role !== UserRole.MANAGER)
+    ) {
+      throw new ForbiddenException('Managers can only give leads to themselves, their own team, or another Manager');
+    }
+
+    const userById = new Map(users.map((u) => [u.id, u]));
+    return [...countByUser].map(([userId, count]) => {
+      const user = userById.get(userId)!;
+      const name = `${user.firstName} ${user.lastName}`;
+      const isManager = user.role === UserRole.MANAGER;
+      return {
+        userId,
+        name,
+        count,
+        team: {
+          managerId: isManager ? userId : user.managerId,
+          managerName: isManager ? name : user.manager ? `${user.manager.firstName} ${user.manager.lastName}` : null,
+          members: [],
+        },
+      };
+    });
   }
 
   /** Blank upload sheet with the expected columns, plus an instructions sheet. */
@@ -364,7 +542,7 @@ export class LeadImportService implements OnModuleInit {
       'A lead with more than one mobile number: put them all in the Mobile No. cell separated by commas, e.g. "9876543210, 9123456789". The first is the main number; the others are saved as alternate numbers of the same lead.',
       'Keep the Mobile No. column formatted as Text (Home → Number → Text) — otherwise Excel reads comma-separated numbers as one long number and the digits are lost.',
       'A lead whose mobile number (any of them) is already in the CRM is skipped, not duplicated.',
-      'Leads are marked as provided by you. When uploading, you choose who gets them: every manager’s presales team, or specific managers — each picked manager gets an equal share, kept to themselves or spread across themselves and their team.',
+      'Leads are marked as provided by you. When uploading, you choose who gets them: every manager’s presales team, or specific managers — each picked manager gets an equal share, kept to themselves or spread across themselves and their team; or a custom split, where you say how many leads each person gets.',
       `Up to ${MAX_IMPORT_ROWS.toLocaleString('en-IN')} leads and 10 MB per file. Columns not listed above are ignored.`,
     ]) {
       help.addRow({ header: 'Note', hint: note });
@@ -455,13 +633,19 @@ export class LeadImportService implements OnModuleInit {
     uploaderName: string,
     fileName: string,
     sheet: ParsedSheet,
-    { mode, managerIds, managerNames }: { mode: LeadImportAllocationMode; managerIds: string[]; managerNames: string[] },
+    {
+      mode,
+      managerIds,
+      managerNames,
+      quotas,
+    }: { mode: LeadImportAllocationMode; managerIds: string[]; managerNames: string[]; quotas?: UploadQuota[] },
   ): Promise<void> {
     const { organizationId } = actor;
     const providedBy = uploaderLabel(actor.role, uploaderName);
-    // With nobody available among those picked, a Manager's leads fall back
-    // to the Manager themselves — left unassigned, they'd drop out of view
-    // (unassigned leads are the Admin's to hand out).
+    // With nobody available among those picked — or leads left over once a
+    // custom split is used up — a Manager's leads fall back to the Manager
+    // themselves: left unassigned, they'd drop out of view (unassigned
+    // leads are the Admin's to hand out).
     const fallbackAssignee =
       actor.role === UserRole.MANAGER
         ? {
@@ -483,14 +667,15 @@ export class LeadImportService implements OnModuleInit {
     let failure: string | null = null;
 
     try {
-      const splitter = await this.allocationService.createTeamSplitter(
-        organizationId,
-        mode === LeadImportAllocationMode.ALL_TEAMS
-          ? undefined
-          : { ids: managerIds, withTeams: mode === LeadImportAllocationMode.MANAGERS_AND_TEAMS },
-      );
-      const projects = await this.prisma.project.findMany({ where: { organizationId }, select: { id: true, name: true } });
-      const projectIdByName = new Map(projects.map((p) => [p.name.trim().toLowerCase(), p.id]));
+      const splitter: UploadSplitter = quotas
+        ? new QuotaSplitter(quotas)
+        : await this.allocationService.createTeamSplitter(
+            organizationId,
+            mode === LeadImportAllocationMode.ALL_TEAMS
+              ? undefined
+              : { ids: managerIds, withTeams: mode === LeadImportAllocationMode.MANAGERS_AND_TEAMS },
+          );
+      const projectIdByName = await this.projectIdsByName(organizationId);
       const rowByPhone = new Map<string, number>();
       let lastFlush = Date.now();
 

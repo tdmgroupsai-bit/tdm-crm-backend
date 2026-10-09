@@ -71,6 +71,7 @@ export class LeadsController {
         file: { type: 'string', format: 'binary' },
         allocationMode: { type: 'string', enum: Object.values(LeadImportAllocationMode) },
         managerIds: { type: 'array', items: { type: 'string' } },
+        customAllocations: { type: 'string', description: 'JSON array of { userId, count }' },
       },
     },
   })
@@ -80,8 +81,8 @@ export class LeadsController {
       'The file is checked immediately and kept for the Admin to download; its rows are then imported in the ' +
       "background. `allocationMode` says who gets the leads: every Manager's presales team (ALL_TEAMS), or the " +
       'Managers named in `managerIds` — each an equal share, kept to themselves (MANAGERS_ONLY) or spread across ' +
-      'themselves and their presales team (MANAGERS_AND_TEAMS). Poll GET /leads/imports/:id for progress and the ' +
-      'per-row outcome.',
+      'themselves and their presales team (MANAGERS_AND_TEAMS) — or the people in `customAllocations`, each with ' +
+      'their own number of leads (CUSTOM). Poll GET /leads/imports/:id for progress and the per-row outcome.',
   })
   importLeads(
     @CurrentUser() actor: AuthenticatedUser,
@@ -89,6 +90,23 @@ export class LeadsController {
     @Body() dto: ImportLeadsDto,
   ) {
     return this.leadImportService.startImport(actor, file, dto);
+  }
+
+  @Post('import/preview')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN, UserRole.MANAGER)
+  @ApiBearerAuth('access-token')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_IMPORT_FILE_BYTES, files: 1 } }))
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({ schema: { type: 'object', properties: { file: { type: 'string', format: 'binary' } } } })
+  @ApiOperation({
+    summary: 'Count the leads in a sheet before uploading it (Admin or Manager)',
+    description:
+      'Reads the sheet without saving anything and reports how many rows would become new leads, how many are ' +
+      'already in the CRM (or repeat an earlier row) and how many can’t be read — what a custom split has to give out.',
+  })
+  previewImport(@CurrentUser() actor: AuthenticatedUser, @UploadedFile() file: Express.Multer.File | undefined) {
+    return this.leadImportService.previewImport(actor, file);
   }
 
   @Get('import/template')
