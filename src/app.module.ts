@@ -13,6 +13,7 @@ import { TasksModule } from './modules/tasks/tasks.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
 import { MailModule } from './modules/mail/mail.module';
 import { VerificationModule } from './modules/verification/verification.module';
+import { CallTrackingModule } from './modules/call-tracking/call-tracking.module';
 
 @Module({
   imports: [
@@ -30,6 +31,7 @@ import { VerificationModule } from './modules/verification/verification.module';
     WhatsAppIntegrationModule,
     TasksModule,
     NotificationsModule,
+    CallTrackingModule,
   ],
 })
 export class AppModule {}

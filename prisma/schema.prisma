@@ -409,6 +409,7 @@ model Organization {
   tasks              Task[]
   notifications      Notification[]
   verificationTokens VerificationToken[]
+  callLogs           CallLog[]
 
   @@map("organizations")
 }
@@ -514,6 +515,7 @@ model User {
   tasksOwned         Task[]             @relation("TaskOwner")
   tasksCreated       Task[]             @relation("TaskCreatedBy")
   notifications      Notification[]
+  callLogs           CallLog[]
 
   verificationTokens VerificationToken[]
   passwordResetOtps  PasswordResetOtp[]
@@ -740,6 +742,7 @@ model Lead {
   tasks              Task[]
   attendanceReports  AttendanceLead[]
   notifications      Notification[]
+  callLogs           CallLog[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1461,4 +1464,51 @@ model PushSubscription {
 
   @@index([userId])
   @@map("push_subscriptions")
+}
+
+enum CallDirection {
+  INCOMING
+  OUTGOING
+  MISSED
+  REJECTED
+}
+
+// One phone call between a CRM user and a lead, reported by the mobile app
+// from the phone's own call log. Only calls whose number belongs to a lead
+// the user can see are ever stored — the server re-checks that on sync, so
+// personal calls can't end up here. The recording* fields are filled when
+// the app uploads the call's audio (kept under UPLOADS_DIR/call-recordings).
+model CallLog {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  // Cascades: leads are deleted permanently from the web app, and that must
+  // keep working without the lead service knowing about calls.
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  // Whose phone the call was on.
+  userId String
+  user   User   @relation(fields: [userId], references: [id])
+
+  phone           String
+  phoneNormalized String
+
+  direction       CallDirection
+  startedAt       DateTime
+  durationSeconds Int           @default(0)
+
+  recordingStorageKey String?
+  recordingMimeType   String?
+  recordingSize       Int?
+  recordingUploadedAt DateTime?
+
+  createdAt DateTime @default(now())
+
+  // What makes a re-sent call the same call (the app retries on bad signal).
+  @@unique([userId, startedAt, phoneNormalized])
+  @@index([leadId, startedAt])
+  @@index([organizationId, startedAt])
+  @@map("call_logs")
 }
