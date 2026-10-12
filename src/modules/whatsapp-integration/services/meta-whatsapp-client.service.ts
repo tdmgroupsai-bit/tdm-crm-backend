@@ -149,6 +149,64 @@ export class MetaWhatsAppClientService {
     );
   }
 
+  /**
+   * Step 1 of sending an attachment: hands the file to Meta, which returns a
+   * media id to put in the message. Multipart, so it can't go through
+   * request() — that always sends JSON.
+   */
+  async uploadMedia(
+    phoneNumberId: string,
+    accessToken: string,
+    file: { buffer: Buffer; mimeType: string; fileName: string },
+  ): Promise<{ id: string }> {
+    const form = new FormData();
+    form.append('messaging_product', 'whatsapp');
+    form.append('type', file.mimeType);
+    form.append('file', new Blob([new Uint8Array(file.buffer)], { type: file.mimeType }), file.fileName);
+
+    const res = await fetch(`${this.baseUrl}/${phoneNumberId}/media`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` },
+      body: form,
+    });
+    const body = (await res.json().catch(() => ({}))) as MetaErrorBody & { id?: string };
+    if (!res.ok || !body.id) {
+      const err = body.error;
+      throw new MetaApiError(
+        err?.error_data?.details || err?.message || `Media upload failed with status ${res.status}`,
+        err?.code,
+        err?.error_subcode,
+        res.status,
+      );
+    }
+    return { id: body.id };
+  }
+
+  /** Step 2: the message that carries an uploaded image or document, with an optional caption. */
+  async sendMediaMessage(
+    phoneNumberId: string,
+    accessToken: string,
+    to: string,
+    media: { type: 'image' | 'document'; mediaId: string; caption?: string; fileName?: string },
+  ): Promise<{ messages: { id: string }[] }> {
+    const content = {
+      id: media.mediaId,
+      ...(media.caption ? { caption: media.caption } : {}),
+      // Only documents carry a file name — it's what the recipient sees.
+      ...(media.type === 'document' && media.fileName ? { filename: media.fileName } : {}),
+    };
+    return this.request(`/${phoneNumberId}/messages`, accessToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to,
+        type: media.type,
+        [media.type]: content,
+      }),
+    });
+  }
+
   /** Step 1 of a media download: Meta's short-lived (≈5 min) URL for a media id. */
   async fetchMediaInfo(
     mediaId: string,

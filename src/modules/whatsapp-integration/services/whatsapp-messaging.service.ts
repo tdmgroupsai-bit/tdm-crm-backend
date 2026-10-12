@@ -13,7 +13,12 @@ import { EncryptionService } from '../../../common/crypto/encryption.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { leadVisibilityWhere } from '../../../common/utils/lead-scope.util';
 import { MetaApiError, MetaWhatsAppClientService } from './meta-whatsapp-client.service';
-import { WhatsAppMediaStorageService } from './whatsapp-media-storage.service';
+import { uploadedFileName } from '../../../common/utils/upload.util';
+import {
+  MAX_OUTBOUND_DOCUMENT_BYTES,
+  MAX_OUTBOUND_IMAGE_BYTES,
+  WhatsAppMediaStorageService,
+} from './whatsapp-media-storage.service';
 
 const SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
 // Meta's re-engagement error for messages sent outside the 24h window.
@@ -146,7 +151,7 @@ export class WhatsAppMessagingService {
     };
   }
 
-  /** A stored inbound attachment — same access rule as reading the thread. */
+  /** A stored attachment, received or sent — same access rule as reading the thread. */
   async openMedia(actor: AuthenticatedUser, leadId: string, messageId: string) {
     const lead = await this.getAccessibleLead(actor, leadId);
     const message = await this.prisma.whatsAppMessage.findFirst({ where: { id: messageId, leadId: lead.id } });
@@ -165,7 +170,76 @@ export class WhatsAppMessagingService {
 
   async sendMessage(actor: AuthenticatedUser, leadId: string, text: string) {
     const lead = await this.getAccessibleLead(actor, leadId);
+    const { integration, to } = await this.getReplyTarget(actor, lead);
 
+    return this.recordAndSend(actor, lead, integration, to, { messageType: 'text', textBody: text }, (token) =>
+      this.metaClient.sendTextMessage(integration.phoneNumberId, token, to, text),
+    );
+  }
+
+  /**
+   * Sends an image (JPG/PNG) or a PDF from the chat, with an optional
+   * caption. Our copy of the file is kept so the thread can show it — also
+   * when the send fails.
+   */
+  async sendMedia(
+    actor: AuthenticatedUser,
+    leadId: string,
+    file: Express.Multer.File | undefined,
+    caption: string | undefined,
+  ) {
+    const lead = await this.getAccessibleLead(actor, leadId);
+    if (!file?.buffer?.length) {
+      throw new BadRequestException('Choose a file to send (multipart field "file")');
+    }
+    const type = this.mediaStorage.detectOutboundType(file.buffer);
+    if (!type) {
+      throw new BadRequestException('Only JPG or PNG images and PDF files can be sent on WhatsApp from here');
+    }
+    if (type.messageType === 'image' && file.size > MAX_OUTBOUND_IMAGE_BYTES) {
+      throw new BadRequestException('WhatsApp only accepts images up to 5 MB');
+    }
+    if (file.size > MAX_OUTBOUND_DOCUMENT_BYTES) {
+      throw new BadRequestException('The PDF must be 50 MB or smaller');
+    }
+
+    const { integration, to } = await this.getReplyTarget(actor, lead);
+    const fileName = uploadedFileName(file);
+    const text = caption?.trim() || undefined;
+    const mediaStorageKey = await this.mediaStorage.saveOutbound(file.buffer, type);
+
+    return this.recordAndSend(
+      actor,
+      lead,
+      integration,
+      to,
+      {
+        messageType: type.messageType,
+        textBody: text ?? null,
+        mediaMimeType: type.mimeType,
+        mediaStorageKey,
+        mediaFileName: fileName,
+        mediaSize: file.size,
+      },
+      async (token) => {
+        const { id: mediaId } = await this.metaClient.uploadMedia(integration.phoneNumberId, token, {
+          buffer: file.buffer,
+          mimeType: type.mimeType,
+          fileName,
+        });
+        const result = await this.metaClient.sendMediaMessage(integration.phoneNumberId, token, to, {
+          type: type.messageType,
+          mediaId,
+          caption: text,
+          fileName,
+        });
+        return { ...result, mediaId };
+      },
+    );
+  }
+
+  /** Who a free-form reply goes to — refused once the 24-hour window has closed. */
+  private async getReplyTarget(actor: AuthenticatedUser, lead: Lead) {
     // Replies go to the exact WhatsApp number that messaged in — the lead
     // may have come from another channel (matched by phone number), in which
     // case sourceLeadId is that portal's id, not a WhatsApp number.
@@ -187,10 +261,7 @@ export class WhatsAppMessagingService {
       );
     }
 
-    const to = lastInbound.fromPhone.replace(/^\+/, '');
-    return this.recordAndSend(actor, lead, integration, to, { messageType: 'text', textBody: text }, (token) =>
-      this.metaClient.sendTextMessage(integration.phoneNumberId, token, to, text),
-    );
+    return { integration, to: lastInbound.fromPhone.replace(/^\+/, '') };
   }
 
   /**
@@ -262,8 +333,15 @@ export class WhatsAppMessagingService {
     lead: Lead,
     integration: WhatsAppIntegration,
     to: string,
-    content: { messageType: string; textBody: string },
-    send: (accessToken: string) => Promise<{ messages?: { id: string }[] }>,
+    content: {
+      messageType: string;
+      textBody: string | null;
+      mediaMimeType?: string;
+      mediaStorageKey?: string;
+      mediaFileName?: string;
+      mediaSize?: number;
+    },
+    send: (accessToken: string) => Promise<{ messages?: { id: string }[]; mediaId?: string }>,
   ) {
     const accessToken = this.encryption.decrypt(integration.accessTokenEncrypted);
 
@@ -275,8 +353,7 @@ export class WhatsAppMessagingService {
         direction: WhatsAppMessageDirection.OUTBOUND,
         fromPhone: integration.displayPhoneNumber ?? integration.phoneNumberId,
         toPhone: to,
-        messageType: content.messageType,
-        textBody: content.textBody,
+        ...content,
         phoneNumberId: integration.phoneNumberId,
         status: WhatsAppMessageStatus.QUEUED,
         sentByUserId: actor.userId,
@@ -290,6 +367,7 @@ export class WhatsAppMessagingService {
         where: { id: message.id },
         data: {
           waMessageId: result.messages?.[0]?.id,
+          mediaId: result.mediaId,
           status: WhatsAppMessageStatus.SENT,
           waTimestamp: new Date(),
         },

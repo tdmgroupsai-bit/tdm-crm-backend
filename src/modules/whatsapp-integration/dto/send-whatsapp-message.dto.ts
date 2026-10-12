@@ -1,10 +1,19 @@
-import { IsNotEmpty, IsString, MaxLength } from 'class-validator';
+import { IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
 
 export class SendWhatsAppMessageDto {
   @IsNotEmpty({ message: 'text is required' })
   @IsString()
   @MaxLength(4096)
   text!: string;
+}
+
+// Sent as multipart form fields alongside the file.
+export class SendWhatsAppMediaDto {
+  // WhatsApp's caption limit.
+  @IsOptional()
+  @IsString()
+  @MaxLength(1024)
+  caption?: string;
 }
 
 export class SendWhatsAppTemplateDto {
