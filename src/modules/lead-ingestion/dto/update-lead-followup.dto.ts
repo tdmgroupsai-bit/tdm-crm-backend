@@ -52,12 +52,30 @@ export class UpdateLeadFollowUpDto {
   @IsEnum(LeadPurpose)
   purpose?: LeadPurpose;
 
-  @ApiProperty({ required: false, description: 'Plot size in sq ft' })
+  @ApiProperty({ required: false, nullable: true, description: 'Plot size in sq ft — the low end when plotSizeMaxSqFt is set; null clears it' })
   @IsOptional()
   @Type(() => Number)
   @IsNumber()
   @Min(0)
-  plotSizeSqFt?: number;
+  plotSizeSqFt?: number | null;
+
+  @ApiProperty({ required: false, nullable: true, description: 'High end of a plot size range, in sq ft; null for a single size' })
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  plotSizeMaxSqFt?: number | null;
+
+  @ApiProperty({ required: false, nullable: true, example: 2500000, description: 'Budget, or its low end; null clears it' })
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  budgetMin?: number | null;
+
+  @ApiProperty({ required: false, nullable: true, example: 4000000, description: 'High end of the budget (same as budgetMin for a single amount)' })
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  budgetMax?: number | null;
 
   @ApiProperty({ required: false, description: "The customer's main objection so far" })
   @IsOptional()

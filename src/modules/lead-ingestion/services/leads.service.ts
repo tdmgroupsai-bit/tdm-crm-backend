@@ -516,19 +516,17 @@ export class LeadsService {
    * The lead, if the actor may edit or delete its record: Admins/Super
    * Admins any lead in the org; a Manager only leads that were added by
    * hand or from an Excel sheet (portal/WhatsApp leads stay the Admin's)
-   * and that sit in their own team. Everyone else, never.
+   * and that sit in their own team. Whoever a lead is assigned to may also
+   * edit it, whatever its source — but not delete it.
    */
   private async findManageableLead(actor: AuthenticatedUser, leadId: string, action: 'edit' | 'delete') {
     const isPrivileged = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
-    if (!isPrivileged && actor.role !== UserRole.MANAGER) {
-      throw new ForbiddenException(`Only Managers, Admins, or Super Admins can ${action} leads`);
-    }
 
     const lead = await this.prisma.lead.findFirst({
       where: {
         id: leadId,
         organizationId: actor.organizationId,
-        ...(isPrivileged ? {} : managerLeadScope(actor.userId)),
+        ...leadVisibilityWhere(actor),
       },
       include: {
         assignedTo: { select: { firstName: true, lastName: true, managerId: true } },
@@ -539,7 +537,14 @@ export class LeadsService {
       throw new NotFoundException('Lead not found');
     }
 
-    if (!isPrivileged && !isManuallyAddedLead(lead)) {
+    if (isPrivileged || (action === 'edit' && lead.assignedToId === actor.userId)) {
+      return lead;
+    }
+
+    if (actor.role !== UserRole.MANAGER) {
+      throw new ForbiddenException(`Only Managers, Admins, or Super Admins can ${action} leads`);
+    }
+    if (!isManuallyAddedLead(lead)) {
       throw new ForbiddenException(
         `Managers can only ${action} leads that were added manually or uploaded from Excel — ask an Admin to ${action} this one`,
       );
@@ -559,8 +564,8 @@ export class LeadsService {
   /**
    * Edits a lead's own details — name, numbers, email, project, interest,
    * budget, referral. Admins can edit any lead; Managers the manually added
-   * and Excel-uploaded leads in their team (see findManageableLead). The
-   * change is logged on the lead's timeline and the Admins are notified
+   * and Excel-uploaded leads in their team; the assignee their own lead (see
+   * findManageableLead). The change is logged on the lead's timeline and the Admins are notified
    * with exactly what changed.
    */
   async updateDetails(actor: AuthenticatedUser, leadId: string, dto: UpdateLeadDetailsDto) {
@@ -907,7 +912,7 @@ export class LeadsService {
 
   /**
    * Updates follow-up tracking fields (last contact, next follow-up, site
-   * visit, booking probability/value, objections, etc). Same access rule as
+   * visit, budget, plot size, booking probability/value, objections, etc). Same access rule as
    * `updateStatus`: the lead's assignee, their Manager, or an Admin/Super
    * Admin.
    */
@@ -935,6 +940,18 @@ export class LeadsService {
       }
     }
 
+    const budgetMin = dto.budgetMin !== undefined ? dto.budgetMin : lead.budgetMin?.toNumber() ?? null;
+    const budgetMax = dto.budgetMax !== undefined ? dto.budgetMax : lead.budgetMax?.toNumber() ?? null;
+    if (budgetMin != null && budgetMax != null && budgetMin > budgetMax) {
+      throw new BadRequestException('budgetMin cannot be more than budgetMax');
+    }
+
+    const plotSize = dto.plotSizeSqFt !== undefined ? dto.plotSizeSqFt : lead.plotSizeSqFt;
+    const plotSizeMax = dto.plotSizeMaxSqFt !== undefined ? dto.plotSizeMaxSqFt : lead.plotSizeMaxSqFt;
+    if (plotSizeMax != null && (plotSize == null || plotSize > plotSizeMax)) {
+      throw new BadRequestException('plotSizeMaxSqFt needs a plotSizeSqFt that is not more than it');
+    }
+
     const updated = await this.prisma.lead.update({
       where: { id: leadId },
       data: {
@@ -946,6 +963,9 @@ export class LeadsService {
         leadTemperature: dto.leadTemperature,
         purpose: dto.purpose,
         plotSizeSqFt: dto.plotSizeSqFt,
+        plotSizeMaxSqFt: dto.plotSizeMaxSqFt,
+        budgetMin: dto.budgetMin,
+        budgetMax: dto.budgetMax,
         mainObjection: dto.mainObjection,
         bookingProbability: dto.bookingProbability,
         bookingStatus: dto.bookingStatus,

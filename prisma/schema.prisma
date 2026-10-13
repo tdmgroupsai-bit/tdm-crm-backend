@@ -719,8 +719,10 @@ model Lead {
   // lead sheet — the UUID `id` above stays the primary/foreign key.
   leadNumber Int @unique @default(autoincrement())
 
-  plotSizeSqFt Float?
-  purpose      LeadPurpose?
+  // A single size, or the low end of a range when plotSizeMaxSqFt is set.
+  plotSizeSqFt    Float?
+  plotSizeMaxSqFt Float?
+  purpose         LeadPurpose?
 
   // --- Follow-up management (set by the assigned employee) ---
   leadTemperature    LeadTemperature?

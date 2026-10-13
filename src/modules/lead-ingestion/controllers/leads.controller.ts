@@ -343,7 +343,8 @@ export class LeadsController {
   @ApiOperation({
     summary: "Edit a lead's details — name, numbers, email, project, interest, budget, referral",
     description:
-      'Admins/Super Admins can edit any lead; Managers the manually added and Excel-uploaded leads in their own team. ' +
+      'Admins/Super Admins can edit any lead; Managers the manually added and Excel-uploaded leads in their own team; ' +
+      'the person a lead is assigned to, that lead. ' +
       'The org\'s Admins are notified of exactly what changed.',
   })
   updateDetails(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: UpdateLeadDetailsDto) {
