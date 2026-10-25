@@ -7,7 +7,7 @@ import { BookingStatus, LeadPurpose, LeadTemperature, VisitStatus } from '@prism
  * Everything the assigned employee (or their Manager/Admin) tracks about
  * ongoing contact with a lead — surfaced both on the lead detail page
  * ("Follow-Up Management") and as columns on the Excel-style Lead Sheet.
- * All fields optional: callers PATCH only what changed.
+ * All fields optional: callers PATCH only what changed, and null clears a field.
  */
 export class UpdateLeadFollowUpDto {
   @ApiProperty({
@@ -25,32 +25,32 @@ export class UpdateLeadFollowUpDto {
   @ApiProperty({ required: false, example: '2026-09-18T10:30:00.000Z' })
   @IsOptional()
   @IsDateString()
-  lastContactedAt?: string;
+  lastContactedAt?: string | null;
 
   @ApiProperty({ required: false, example: '2026-09-22T10:30:00.000Z' })
   @IsOptional()
   @IsDateString()
-  nextFollowUpAt?: string;
+  nextFollowUpAt?: string | null;
 
   @ApiProperty({ required: false })
   @IsOptional()
   @IsDateString()
-  siteVisitDate?: string;
+  siteVisitDate?: string | null;
 
   @ApiProperty({ enum: VisitStatus, required: false })
   @IsOptional()
   @IsEnum(VisitStatus)
-  visitStatus?: VisitStatus;
+  visitStatus?: VisitStatus | null;
 
   @ApiProperty({ enum: LeadTemperature, required: false })
   @IsOptional()
   @IsEnum(LeadTemperature)
-  leadTemperature?: LeadTemperature;
+  leadTemperature?: LeadTemperature | null;
 
   @ApiProperty({ enum: LeadPurpose, required: false })
   @IsOptional()
   @IsEnum(LeadPurpose)
-  purpose?: LeadPurpose;
+  purpose?: LeadPurpose | null;
 
   @ApiProperty({ required: false, nullable: true, description: 'Plot size in sq ft — the low end when plotSizeMaxSqFt is set; null clears it' })
   @IsOptional()
@@ -80,7 +80,7 @@ export class UpdateLeadFollowUpDto {
   @ApiProperty({ required: false, description: "The customer's main objection so far" })
   @IsOptional()
   @IsString()
-  mainObjection?: string;
+  mainObjection?: string | null;
 
   @ApiProperty({ required: false, minimum: 0, maximum: 100 })
   @IsOptional()
@@ -88,27 +88,27 @@ export class UpdateLeadFollowUpDto {
   @IsInt()
   @Min(0)
   @Max(100)
-  bookingProbability?: number;
+  bookingProbability?: number | null;
 
   @ApiProperty({ enum: BookingStatus, required: false })
   @IsOptional()
   @IsEnum(BookingStatus)
-  bookingStatus?: BookingStatus;
+  bookingStatus?: BookingStatus | null;
 
   @ApiProperty({ required: false })
   @IsOptional()
   @Type(() => Number)
   @IsNumber()
   @Min(0)
-  bookingValue?: number;
+  bookingValue?: number | null;
 
   @ApiProperty({ required: false, description: 'Why the lead was lost, or why it is being nurtured instead' })
   @IsOptional()
   @IsString()
-  lostNurtureReason?: string;
+  lostNurtureReason?: string | null;
 
   @ApiProperty({ required: false })
   @IsOptional()
   @IsString()
-  remarks?: string;
+  remarks?: string | null;
 }

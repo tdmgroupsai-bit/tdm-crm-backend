@@ -3,7 +3,9 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
+  OnApplicationBootstrap,
 } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { PlotSizeMode, Prisma, UserRole } from '@prisma/client';
@@ -46,7 +48,9 @@ const NO_BROCHURE = {
 } satisfies Prisma.ProjectUpdateInput;
 
 @Injectable()
-export class ProjectsService {
+export class ProjectsService implements OnApplicationBootstrap {
+  private readonly logger = new Logger(ProjectsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly brochureStorage: BrochureStorageService,
@@ -219,6 +223,35 @@ export class ProjectsService {
   }
 
   /**
+   * Startup check: projects whose brochure file isn't on this server's disk.
+   * All of them missing at once usually means the uploads folder isn't
+   * persistent (e.g. no Docker volume) and was wiped by a redeploy. Never
+   * blocks startup.
+   */
+  async onApplicationBootstrap(): Promise<void> {
+    try {
+      const withBrochure = await this.prisma.project.findMany({
+        where: { brochureStorageKey: { not: null } },
+        select: { id: true, name: true, brochureStorageKey: true },
+      });
+      const missing: string[] = [];
+      for (const p of withBrochure) {
+        if (!(await this.brochureStorage.exists(p.brochureStorageKey!))) missing.push(`"${p.name}" (${p.id})`);
+      }
+      const where = this.brochureStorage.directory;
+      if (missing.length === 0) {
+        this.logger.log(`Brochures: ${withBrochure.length} on file in ${where}`);
+      } else {
+        this.logger.warn(
+          `Brochures: ${missing.length} of ${withBrochure.length} files missing from ${where} — their public links return 404 until re-uploaded: ${missing.slice(0, 20).join(', ')}${missing.length > 20 ? ', …' : ''}`,
+        );
+      }
+    } catch (error) {
+      this.logger.warn(`Brochure startup check skipped: ${(error as Error).message}`);
+    }
+  }
+
+  /**
    * Adds or replaces the project's brochure. A replacement keeps the public
    * token, so brochure links already sent to customers show the new file.
    */
@@ -276,15 +309,33 @@ export class ProjectsService {
     return updated;
   }
 
-  /** The brochure behind a public link, for customers who received it — no login involved. */
+  /**
+   * The brochure behind a public link, for customers who received it — no
+   * login involved. Every way it can fail gets the same public 404; the
+   * server log says which one it was.
+   */
   async openPublicBrochure(token: string) {
+    const unavailable = (reason: string) => {
+      this.logger.warn(`Public brochure ${token} not served: ${reason}`);
+      return new NotFoundException('This brochure is no longer available');
+    };
+
     const project = await this.prisma.project.findUnique({
       where: { brochureToken: token },
-      select: { brochureStorageKey: true, brochureFileName: true, brochureMimeType: true },
+      select: { id: true, name: true, brochureStorageKey: true, brochureFileName: true, brochureMimeType: true },
     });
-    const file = project?.brochureStorageKey ? await this.brochureStorage.open(project.brochureStorageKey) : null;
-    if (!project || !file) {
-      throw new NotFoundException('This brochure is no longer available');
+    if (!project) {
+      throw unavailable(
+        'no project in this database has that token (brochure removed, project deleted, or the link was issued by a different server/database)',
+      );
+    }
+    const label = `project "${project.name}" (${project.id})`;
+    if (!project.brochureStorageKey) {
+      throw unavailable(`${label} has the token but no brochure file recorded`);
+    }
+    const file = await this.brochureStorage.open(project.brochureStorageKey);
+    if ('missing' in file) {
+      throw unavailable(`${label}'s brochure file is gone — ${file.missing}. Is UPLOADS_DIR on persistent storage?`);
     }
 
     return {

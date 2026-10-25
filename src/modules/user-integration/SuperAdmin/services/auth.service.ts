@@ -63,7 +63,7 @@ export class AuthService {
       },
       {
         secret: this.configService.get<string>('JWT_ACCESS_SECRET', 'dev-access-secret'),
-        expiresIn: this.configService.get<string>('JWT_ACCESS_EXPIRES_IN', '15m'),
+        expiresIn: this.configService.get<string>('JWT_ACCESS_EXPIRES_IN', '1h'),
       },
     );
   }
@@ -139,7 +139,7 @@ export class AuthService {
     return {
       accessToken,
       refreshToken,
-      expiresIn: this.configService.get<string>('JWT_ACCESS_EXPIRES_IN', '15m'),
+      expiresIn: this.configService.get<string>('JWT_ACCESS_EXPIRES_IN', '1h'),
       user: {
         id: user.id,
         email: user.email,
@@ -191,7 +191,7 @@ export class AuthService {
     return {
       accessToken,
       refreshToken,
-      expiresIn: this.configService.get<string>('JWT_ACCESS_EXPIRES_IN', '15m'),
+      expiresIn: this.configService.get<string>('JWT_ACCESS_EXPIRES_IN', '1h'),
     };
   }
 

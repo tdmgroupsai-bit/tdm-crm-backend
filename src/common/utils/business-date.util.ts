@@ -69,3 +69,21 @@ export function businessDayStartInstant(input: Date | string = new Date()): Date
 export function businessDayEndInstant(input: Date | string = new Date()): Date {
   return new Date(businessDayStartInstant(input).getTime() + 24 * 60 * 60 * 1000 - 1);
 }
+
+/**
+ * A timestamp as people in the business read it, e.g. "Sat, 25 Oct 2026,
+ * 4:00 pm" — in BUSINESS_TIMEZONE, whatever the server's own timezone (UTC
+ * in Docker). For notification and email text.
+ */
+export function formatBusinessDateTime(date: Date): string {
+  return new Intl.DateTimeFormat('en-IN', {
+    timeZone: BUSINESS_TIMEZONE,
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  }).format(date);
+}

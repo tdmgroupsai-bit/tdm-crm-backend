@@ -7,6 +7,7 @@ import {
   escapeHtml as esc,
   button,
   credentialsPanel,
+  detailsPanel,
   fallbackLink,
   greeting,
   note,
@@ -60,6 +61,25 @@ interface PasswordResetOtpParams {
    * instead of the demo org they happen to sit in.
    */
   orgName?: string | null;
+}
+
+interface TaskNoticeParams {
+  to: string;
+  name: string;
+  orgName: string;
+  /** What happened: a reminder fired, or the task was (re)assigned to them. */
+  kind: 'reminder' | 'assigned' | 'reassigned';
+  /** Headline line, e.g. "Due in 6 hours" — the same text as the in-app notification. */
+  summary: string;
+  taskTitle: string;
+  description: string | null;
+  /** Already formatted in the business timezone; null when the task has no due time. */
+  dueText: string | null;
+  priority: string;
+  leadText: string | null;
+  assignedBy: string | null;
+  /** The To-do page; null when the frontend URL isn't configured. */
+  url: string | null;
 }
 
 /**
@@ -346,6 +366,40 @@ export class MailService {
       html,
       orgName ? this.orgFromName(orgName) : undefined,
     );
+  }
+
+  /** A task reminder, or a task being assigned to someone — sent to the assignee. */
+  async sendTaskNotice(params: TaskNoticeParams): Promise<void> {
+    const heading =
+      params.kind === 'reminder'
+        ? `Reminder: ${params.taskTitle}`
+        : params.kind === 'reassigned'
+          ? 'A task was reassigned to you'
+          : 'You have a new task';
+    const details: [string, string][] = [
+      ['Task', params.taskTitle],
+      ...(params.dueText ? [['Due', params.dueText] as [string, string]] : []),
+      ['Priority', params.priority],
+      ...(params.leadText ? [['Lead', params.leadText] as [string, string]] : []),
+      ...(params.assignedBy ? [['Assigned by', params.assignedBy] as [string, string]] : []),
+      ...(params.description ? [['Details', params.description] as [string, string]] : []),
+    ];
+
+    const html = organizationShell(params.orgName, {
+      preheader: `${params.taskTitle} — ${params.summary}`,
+      heading,
+      bodyHtml: [
+        greeting(params.name),
+        paragraph(esc(params.summary)),
+        detailsPanel(details),
+        ...(params.url ? [button('Open my tasks', params.url)] : []),
+        note('You get these emails for tasks assigned to you in the CRM. Mark a task complete to stop its reminders.'),
+      ].join(''),
+    });
+
+    const subject =
+      params.kind === 'reminder' ? `Reminder: ${params.taskTitle} — ${params.summary}` : `${heading}: ${params.taskTitle}`;
+    await this.send(params.to, subject, html, this.orgFromName(params.orgName));
   }
 
   /**

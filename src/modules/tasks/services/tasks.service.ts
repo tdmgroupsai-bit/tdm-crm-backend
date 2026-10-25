@@ -3,22 +3,31 @@ import { NotificationType, Task, TaskPriority, TaskStatus, UserRole } from '@pri
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { managerLeadScope } from '../../../common/utils/lead-scope.util';
+import { formatBusinessDateTime } from '../../../common/utils/business-date.util';
+import { TaskEmailService } from '../../notifications/services/task-email.service';
 import { CreateTaskDto } from '../dto/create-task.dto';
 import { UpdateTaskDto } from '../dto/update-task.dto';
 import { TaskQueryDto, TaskSourceFilter } from '../dto/task-query.dto';
 
 /** No reminders configured explicitly: default to 1 day + 6 hours before due. */
 const DEFAULT_REMINDER_OFFSETS_MINUTES = [1440, 360];
+/** Offset of the reminder every task with a due time gets, at the due time itself. */
+const DUE_TIME_OFFSET = 0;
 
 const TASK_INCLUDE = {
   lead: { select: { id: true, fullName: true, phone: true } },
   user: { select: { id: true, firstName: true, lastName: true, role: true } },
   createdBy: { select: { id: true, firstName: true, lastName: true, role: true } },
+  // So the edit form can show the reminders the task actually has.
+  reminders: { select: { offsetMinutes: true, remindAt: true, firedAt: true }, orderBy: { remindAt: 'asc' } },
 } as const;
 
 @Injectable()
 export class TasksService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly taskEmails: TaskEmailService,
+  ) {}
 
   async create(actor: AuthenticatedUser, dto: CreateTaskDto): Promise<Task> {
     if (dto.leadId) {
@@ -50,7 +59,8 @@ export class TasksService {
       await this.notifyAssignment(task, actor, false);
     }
 
-    return task;
+    // Read back, so the response carries the reminders just scheduled.
+    return task.dueAt ? this.prisma.task.findUniqueOrThrow({ where: { id: task.id }, include: TASK_INCLUDE }) : task;
   }
 
   async findMine(actor: AuthenticatedUser, query: TaskQueryDto) {
@@ -141,9 +151,11 @@ export class TasksService {
     });
 
     if (dueAtChanged || dto.reminderOffsetsMinutes) {
+      // Only the due time moved: keep the reminders the task was set up with.
+      const offsets = dto.reminderOffsetsMinutes ?? (await this.currentOffsets(id));
       await this.prisma.taskReminder.deleteMany({ where: { taskId: id, firedAt: null } });
       if (nextDueAt) {
-        await this.scheduleReminders(id, nextDueAt, dto.reminderOffsetsMinutes);
+        await this.scheduleReminders(id, nextDueAt, offsets);
       }
     }
 
@@ -223,20 +235,34 @@ export class TasksService {
   }
 
   private async notifyAssignment(task: Task, actor: AuthenticatedUser, isReassignment: boolean): Promise<void> {
+    const message = `${isReassignment ? 'Reassigned' : 'Assigned'} by ${actor.email}${task.dueAt ? ` — due ${formatBusinessDateTime(task.dueAt)}` : ''} (priority: ${task.priority})`;
     await this.prisma.notification.create({
       data: {
         organizationId: task.organizationId,
         userId: task.userId,
         type: NotificationType.TASK_ASSIGNED,
         title: isReassignment ? `Task reassigned to you: ${task.title}` : `New task assigned: ${task.title}`,
-        message: `${isReassignment ? 'Reassigned' : 'Assigned'} by ${actor.email}${task.dueAt ? ` — due ${task.dueAt.toLocaleString('en-IN')}` : ''} (priority: ${task.priority})`,
+        message,
         taskId: task.id,
       },
     });
+    // Not awaited: an email that's slow or fails mustn't hold up the request.
+    void this.taskEmails.send(
+      task.id,
+      isReassignment ? 'reassigned' : 'assigned',
+      task.dueAt ? `It's due ${formatBusinessDateTime(task.dueAt)}.` : 'It has no due time set.',
+    );
   }
 
+  /**
+   * One reminder per offset before `dueAt`, plus one at the due time itself
+   * — so a task due sooner than its earliest offset still gets reminded.
+   * Offsets left out mean the defaults; an empty list means just the
+   * due-time reminder. Times already past are skipped.
+   */
   private async scheduleReminders(taskId: string, dueAt: Date, offsetsMinutes?: number[]): Promise<void> {
-    const offsets = offsetsMinutes && offsetsMinutes.length > 0 ? offsetsMinutes : DEFAULT_REMINDER_OFFSETS_MINUTES;
+    const chosen = offsetsMinutes ?? DEFAULT_REMINDER_OFFSETS_MINUTES;
+    const offsets = [...new Set([...chosen, DUE_TIME_OFFSET])];
     const now = new Date();
 
     const reminders = offsets
@@ -250,6 +276,13 @@ export class TasksService {
     if (reminders.length > 0) {
       await this.prisma.taskReminder.createMany({ data: reminders });
     }
+  }
+
+  /** The "before" offsets a task's reminders were set up with (fired ones included), or undefined for none recorded. */
+  private async currentOffsets(taskId: string): Promise<number[] | undefined> {
+    const rows = await this.prisma.taskReminder.findMany({ where: { taskId }, select: { offsetMinutes: true } });
+    if (rows.length === 0) return undefined;
+    return [...new Set(rows.map((r) => r.offsetMinutes))].filter((m) => m !== DUE_TIME_OFFSET);
   }
 
   private async assertLeadInOrg(actor: AuthenticatedUser, leadId: string): Promise<void> {

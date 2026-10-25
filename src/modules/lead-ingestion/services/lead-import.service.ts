@@ -467,7 +467,8 @@ export class LeadImportService implements OnModuleInit {
       where: {
         id: { in: [...countByUser.keys()] },
         organizationId: actor.organizationId,
-        role: { in: [UserRole.MANAGER, ...INDIVIDUAL_CONTRIBUTOR_ROLES] },
+        // The uploader can always keep leads themselves ("Just me"), an Admin included.
+        OR: [{ role: { in: [UserRole.MANAGER, ...INDIVIDUAL_CONTRIBUTOR_ROLES] } }, { id: actor.userId }],
         isActive: true,
         isDeleted: false,
       },

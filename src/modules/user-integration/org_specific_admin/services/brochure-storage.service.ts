@@ -7,6 +7,9 @@ import { join, resolve } from 'path';
 
 export const MAX_BROCHURE_BYTES = 50 * 1024 * 1024;
 
+/** A stored file, or why it couldn't be opened (for server logs only). */
+export type BrochureFile = { stream: ReadStream; size: number } | { missing: string };
+
 export interface BrochureType {
   mimeType: string;
   ext: string;
@@ -46,6 +49,11 @@ export class BrochureStorageService {
     this.dir = resolve(config.get<string>('UPLOADS_DIR') || join(process.cwd(), 'uploads'), 'brochures');
   }
 
+  /** Where brochure files live on this server — for log messages. */
+  get directory(): string {
+    return this.dir;
+  }
+
   detectType(buffer: Buffer): BrochureType | null {
     const type = BROCHURE_TYPES.find((t) => t.matches(buffer));
     return type ? { mimeType: type.mimeType, ext: type.ext } : null;
@@ -70,10 +78,27 @@ export class BrochureStorageService {
     }
   }
 
-  /** The stored file, or null when it's missing from disk. */
-  async open(key: string): Promise<{ stream: ReadStream; size: number } | null> {
+  /** The stored file, or the reason it can't be served (missing, not a file, unreadable). */
+  async open(key: string): Promise<BrochureFile> {
     const path = join(this.dir, key);
-    const info = await stat(path).catch(() => null);
-    return info?.isFile() ? { stream: createReadStream(path), size: info.size } : null;
+    try {
+      const info = await stat(path);
+      if (!info.isFile()) return { missing: `${path} exists but is not a file` };
+      return { stream: createReadStream(path), size: info.size };
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      return {
+        missing:
+          code === 'ENOENT'
+            ? `${path} does not exist`
+            : `${path} could not be read (${code ?? (error as Error).message})`,
+      };
+    }
+  }
+
+  /** Whether the file is on disk — for the startup check. */
+  async exists(key: string): Promise<boolean> {
+    const info = await stat(join(this.dir, key)).catch(() => null);
+    return !!info?.isFile();
   }
 }

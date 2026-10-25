@@ -115,6 +115,32 @@ export function credentialsPanel(email: string, tempPassword: string): string {
     </table>`;
 }
 
+/** Label/value pairs in a tinted panel, e.g. a task's due time and priority. Values are escaped. */
+export function detailsPanel(rows: [label: string, value: string][]): string {
+  const cells = rows
+    .map(
+      ([label, value]) => `
+    <tr>
+      <td style="padding: 0 0 4px; font-family: ${FONT}; font-size: 12px; letter-spacing: 0.6px; text-transform: uppercase; color: ${MUTED};">${escapeHtml(label)}</td>
+    </tr>
+    <tr>
+      <td style="padding: 0 0 16px; font-family: ${FONT}; font-size: 15px; font-weight: 600; color: ${INK}; word-break: break-word;">${escapeHtml(value)}</td>
+    </tr>`,
+    )
+    .join('');
+
+  return `
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 8px 0 4px; background-color: #f8fafc; border: 1px solid ${BORDER}; border-radius: 10px;">
+      <tr>
+        <td style="padding: 20px 22px 4px;">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+            ${cells}
+          </table>
+        </td>
+      </tr>
+    </table>`;
+}
+
 /** The reset code, spaced out so it is easy to read off a phone. */
 export function otpPanel(otp: string): string {
   return `

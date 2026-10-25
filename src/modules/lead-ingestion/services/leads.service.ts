@@ -136,6 +136,13 @@ export class LeadsService {
     }
 
     let assignedToId: string | null = dto.assignedToId ?? null;
+    const selfAssigned = assignedToId === actor.userId;
+
+    // Anyone may keep a lead they add themselves; handing it to someone
+    // else is for the roles that assign leads.
+    if (assignedToId && !selfAssigned) {
+      this.assertCanAssign(actor);
+    }
 
     if (assignedToId) {
       const target = await this.prisma.user.findFirst({
@@ -173,7 +180,7 @@ export class LeadsService {
       data: {
         leadId: lead.id,
         type: LeadActivityType.CREATED,
-        description: `Lead manually created by ${actor.email}${assignedToId ? ' and auto/manually assigned' : ''}${dto.referredByName ? ` (referred by ${dto.referredByName})` : ''}`,
+        description: `Lead manually created by ${actor.email}${selfAssigned ? ' and assigned to themselves' : assignedToId ? ' and auto/manually assigned' : ''}${dto.referredByName ? ` (referred by ${dto.referredByName})` : ''}`,
         performedById: actor.userId,
         metadata: { assignedToId, referredByName: dto.referredByName ?? null },
       },
@@ -181,7 +188,11 @@ export class LeadsService {
 
     await this.leadNotifications.notifyCaptured(lead, `manual entry by ${actor.email}`, actor.userId);
     await this.leadNotifications.notifyAssigned(lead, {
-      how: dto.assignedToId ? `assigned by ${actor.email}` : `auto-assigned (added manually by ${actor.email})`,
+      how: selfAssigned
+        ? `self-assigned by ${actor.email}`
+        : dto.assignedToId
+          ? `assigned by ${actor.email}`
+          : `auto-assigned (added manually by ${actor.email})`,
       actorId: actor.userId,
     });
 
@@ -492,7 +503,11 @@ export class LeadsService {
         ...leadVisibilityWhere(actor),
       },
       include: {
-        activityLogs: { orderBy: { createdAt: 'desc' } },
+        // Who made each change, for history such as the lead's past remarks.
+        activityLogs: {
+          orderBy: { createdAt: 'desc' },
+          include: { performedBy: { select: { firstName: true, lastName: true } } },
+        },
         assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
         project: { select: { id: true, name: true } },
         importBatch: IMPORT_BATCH_SUMMARY,
@@ -952,13 +967,16 @@ export class LeadsService {
       throw new BadRequestException('plotSizeMaxSqFt needs a plotSizeSqFt that is not more than it');
     }
 
+    // undefined leaves a date as it is; null clears it.
+    const toDate = (value: string | null | undefined) => (value == null ? value : new Date(value));
+
     const updated = await this.prisma.lead.update({
       where: { id: leadId },
       data: {
         ...(dto.alternatePhones !== undefined ? alternatePhoneFields(lead.phone, dto.alternatePhones) : {}),
-        lastContactedAt: dto.lastContactedAt !== undefined ? new Date(dto.lastContactedAt) : undefined,
-        nextFollowUpAt: dto.nextFollowUpAt !== undefined ? new Date(dto.nextFollowUpAt) : undefined,
-        siteVisitDate: dto.siteVisitDate !== undefined ? new Date(dto.siteVisitDate) : undefined,
+        lastContactedAt: toDate(dto.lastContactedAt),
+        nextFollowUpAt: toDate(dto.nextFollowUpAt),
+        siteVisitDate: toDate(dto.siteVisitDate),
         visitStatus: dto.visitStatus,
         leadTemperature: dto.leadTemperature,
         purpose: dto.purpose,
