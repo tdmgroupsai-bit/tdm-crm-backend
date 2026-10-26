@@ -27,6 +27,9 @@ import { Roles } from '../../../common/decorators/roles.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { LeadsService } from '../services/leads.service';
 import { LeadImportService } from '../services/lead-import.service';
+import { LeadSiteVisitsService } from '../services/lead-site-visits.service';
+import { MAX_SITE_VISIT_PHOTO_BYTES } from '../services/site-visit-photo-storage.service';
+import { CreateSiteVisitDto } from '../dto/create-site-visit.dto';
 import { MAX_IMPORT_FILE_BYTES } from '../utils/lead-import.util';
 import { contentDisposition } from '../../../common/utils/upload.util';
 import { ImportLeadsDto } from '../dto/import-leads.dto';
@@ -55,6 +58,7 @@ export class LeadsController {
   constructor(
     private readonly leadsService: LeadsService,
     private readonly leadImportService: LeadImportService,
+    private readonly siteVisitsService: LeadSiteVisitsService,
     private readonly configService: ConfigService,
   ) {}
 
@@ -245,6 +249,68 @@ export class LeadsController {
   @ApiOperation({ summary: "Change a lead's status (the assignee, their manager, or an admin/super admin)" })
   updateStatus(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: UpdateLeadStatusDto) {
     return this.leadsService.updateStatus(actor, id, dto);
+  }
+
+  @Post(':id/site-visits')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_SITE_VISIT_PHOTO_BYTES, files: 1 } }))
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['file', 'projectId', 'clientName', 'visitedAt', 'clientBy', 'visitBy'],
+      properties: {
+        file: { type: 'string', format: 'binary' },
+        projectId: { type: 'string' },
+        clientName: { type: 'string' },
+        visitedAt: { type: 'string', format: 'date-time' },
+        clientBy: { type: 'string' },
+        visitBy: { type: 'string' },
+      },
+    },
+  })
+  @ApiOperation({
+    summary: 'Record a site visit that took place, with one photo — moves the lead to In Progress → Site visit done',
+    description:
+      'Same people as a status change: the assignee, their Manager, or an Admin/Super Admin. Also sets the lead\'s ' +
+      'site visit date to the visit time and its visit status to Done. Photo: JPG, PNG or WEBP, up to 15 MB.',
+  })
+  createSiteVisit(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() dto: CreateSiteVisitDto,
+    @UploadedFile() photo: Express.Multer.File | undefined,
+  ) {
+    return this.siteVisitsService.create(actor, id, dto, photo);
+  }
+
+  @Get(':id/site-visits')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: "A lead's recorded site visits, latest first (anyone who can open the lead)" })
+  listSiteVisits(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
+    return this.siteVisitsService.list(actor, id);
+  }
+
+  @Get(':id/site-visits/:visitId/photo')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({ summary: "A site visit's photo (anyone who can open the lead)" })
+  async siteVisitPhoto(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('visitId') visitId: string,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const file = await this.siteVisitsService.openPhoto(actor, id, visitId);
+    // A visit's photo never changes, so the browser may keep it for a while.
+    res.set({ 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400' });
+    return new StreamableFile(file.stream, {
+      type: file.mimeType,
+      length: file.size,
+      disposition: contentDisposition('inline', file.fileName),
+    });
   }
 
   @Patch(':id/follow-up')

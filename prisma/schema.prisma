@@ -126,6 +126,7 @@ enum LeadProgressStage {
   FOLLOW_UP_SENT
   NEGOTIATION
   SITE_VISIT_SCHEDULED
+  SITE_VISIT_DONE
   DOCUMENTATION_PENDING
   AWAITING_DECISION
   NPC
@@ -411,6 +412,7 @@ model Organization {
   notifications      Notification[]
   verificationTokens VerificationToken[]
   callLogs           CallLog[]
+  siteVisits         LeadSiteVisit[]
 
   @@map("organizations")
 }
@@ -517,6 +519,7 @@ model User {
   tasksCreated       Task[]             @relation("TaskCreatedBy")
   notifications      Notification[]
   callLogs           CallLog[]
+  siteVisits         LeadSiteVisit[]
 
   verificationTokens VerificationToken[]
   passwordResetOtps  PasswordResetOtp[]
@@ -746,6 +749,7 @@ model Lead {
   attendanceReports  AttendanceLead[]
   notifications      Notification[]
   callLogs           CallLog[]
+  siteVisits         LeadSiteVisit[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -928,10 +932,11 @@ model Project {
 
   isActive Boolean @default(true)
 
-  managers  ProjectManager[]
-  presales  ProjectPresales[]
-  leads     Lead[]
-  adSources WhatsAppAdSource[]
+  managers   ProjectManager[]
+  presales   ProjectPresales[]
+  leads      Lead[]
+  adSources  WhatsAppAdSource[]
+  siteVisits LeadSiteVisit[]
 
   allocationStates LeadAllocationState[]
 
@@ -1514,4 +1519,45 @@ model CallLog {
   @@index([leadId, startedAt])
   @@index([organizationId, startedAt])
   @@map("call_logs")
+}
+
+/// A site visit that took place, recorded when a lead is moved to the
+/// "Site visit done" stage — with one photo taken at the site.
+model LeadSiteVisit {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  // Cascades like call logs: leads are deleted permanently from the web app.
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  // The project visited. Its name is kept too, so the record still reads
+  // right if the project is renamed or deleted.
+  projectId   String?
+  project     Project? @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  projectName String
+
+  // As entered on the form; prefilled from the lead and its assignee.
+  clientName String
+  visitedAt  DateTime
+  /// Who handled the client for the visit.
+  clientBy   String
+  /// Who went on the visit with the client.
+  visitBy    String
+
+  photoStorageKey String
+  photoFileName   String
+  photoMimeType   String
+  photoSizeBytes  Int
+
+  // Who filled in the form.
+  createdById String
+  createdBy   User   @relation(fields: [createdById], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([leadId, visitedAt])
+  @@index([organizationId, visitedAt])
+  @@map("lead_site_visits")
 }

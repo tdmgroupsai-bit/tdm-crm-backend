@@ -17,9 +17,11 @@ import {
   LeadTemperature,
   Prisma,
   UserRole,
+  VisitStatus,
 } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import { formatBusinessDateTime } from '../../../common/utils/business-date.util';
 import { leadVisibilityWhere, managerLeadScope } from '../../../common/utils/lead-scope.util';
 import { CreateLeadManualDto } from '../dto/create-lead-manual.dto';
 import { PortalIngestDto } from '../dto/portal-ingest.dto';
@@ -39,6 +41,21 @@ import { LeadChangeActor, LeadFieldChange, LeadNotificationsService } from './le
 export function isManuallyAddedLead(lead: Pick<Lead, 'intakeChannel' | 'source'>): boolean {
   if (lead.intakeChannel === null) return lead.source === LeadSource.MANUAL;
   return lead.intakeChannel === LeadIntakeChannel.MANUAL || lead.intakeChannel === LeadIntakeChannel.BULK_UPLOAD;
+}
+
+/**
+ * Who may move a lead through its statuses (and record its site visits):
+ * the person it's assigned to, their Manager, or an Admin/Super Admin.
+ */
+export function canChangeLeadStatus(
+  actor: AuthenticatedUser,
+  lead: Pick<Lead, 'assignedToId'> & { assignedTo: { managerId: string | null } | null },
+): boolean {
+  return (
+    lead.assignedToId === actor.userId ||
+    (actor.role === UserRole.MANAGER && lead.assignedTo?.managerId === actor.userId) ||
+    ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role)
+  );
 }
 
 /** `isManuallyAddedLead` as a query filter. */
@@ -856,13 +873,20 @@ export class LeadsService {
       throw new NotFoundException('Lead not found');
     }
 
-    const isOwnLead = lead.assignedToId === actor.userId;
-    const isManagerOfAssignee = actor.role === UserRole.MANAGER && lead.assignedTo?.managerId === actor.userId;
-    const isPrivileged = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
-
-    if (!isOwnLead && !isManagerOfAssignee && !isPrivileged) {
+    if (!canChangeLeadStatus(actor, lead)) {
       throw new ForbiddenException("You do not have permission to change this lead's status");
     }
+
+    // "Site visit done" is set by recording the visit (with its photo), never on its own.
+    if (newStatus === LeadStatus.IN_PROGRESS && progressStage === LeadProgressStage.SITE_VISIT_DONE) {
+      throw new BadRequestException('Record the site visit, with its photo, to move a lead to "Site visit done"');
+    }
+
+    // The time a site visit is booked for, kept on the lead's follow-up fields.
+    const scheduledVisitAt =
+      newStatus === LeadStatus.IN_PROGRESS && progressStage === LeadProgressStage.SITE_VISIT_SCHEDULED && dto.siteVisitAt
+        ? new Date(dto.siteVisitAt)
+        : null;
 
     const isSameStatus = lead.status === newStatus;
     if (isSameStatus && newStatus !== LeadStatus.IN_PROGRESS) {
@@ -883,12 +907,15 @@ export class LeadsService {
         progressStageNote: newStatus === LeadStatus.IN_PROGRESS ? progressStageNote ?? null : null,
         // Monthly conversion targets count a sale in the month it closed.
         ...(isSameStatus ? {} : { convertedAt: newStatus === LeadStatus.CONVERTED ? new Date() : null }),
+        ...(scheduledVisitAt ? { siteVisitDate: scheduledVisitAt, visitStatus: VisitStatus.SCHEDULED } : {}),
       },
     });
 
     const stageNote =
       newStatus === LeadStatus.IN_PROGRESS
-        ? ` (stage: ${progressStage === LeadProgressStage.OTHER ? progressStageNote : progressStage})`
+        ? ` (stage: ${progressStage === LeadProgressStage.OTHER ? progressStageNote : progressStage}${
+            scheduledVisitAt ? `, visit on ${formatBusinessDateTime(scheduledVisitAt)}` : ''
+          })`
         : '';
 
     await this.prisma.leadActivityLog.create({
@@ -899,7 +926,13 @@ export class LeadsService {
           ? `Progress stage updated${stageNote} by ${actor.email}`
           : `Status changed from ${previousStatus} to ${newStatus}${stageNote} by ${actor.email}`,
         performedById: actor.userId,
-        metadata: { previousStatus, newStatus, progressStage: progressStage ?? null, progressStageNote: progressStageNote ?? null },
+        metadata: {
+          previousStatus,
+          newStatus,
+          progressStage: progressStage ?? null,
+          progressStageNote: progressStageNote ?? null,
+          ...(scheduledVisitAt ? { siteVisitAt: scheduledVisitAt.toISOString() } : {}),
+        },
       },
     });
 

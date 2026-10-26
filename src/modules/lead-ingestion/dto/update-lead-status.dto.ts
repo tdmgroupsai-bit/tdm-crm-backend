@@ -1,5 +1,5 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { IsEnum, IsOptional, IsString, ValidateIf } from 'class-validator';
+import { IsDateString, IsEnum, IsOptional, IsString, ValidateIf } from 'class-validator';
 import { LeadProgressStage, LeadStatus } from '@prisma/client';
 
 export class UpdateLeadStatusDto {
@@ -23,4 +23,15 @@ export class UpdateLeadStatusDto {
   @ValidateIf((dto: UpdateLeadStatusDto) => dto.progressStage === LeadProgressStage.OTHER)
   @IsString()
   progressStageNote?: string;
+
+  @ApiProperty({
+    required: false,
+    example: '2026-10-28T10:30:00.000Z',
+    description:
+      'With progressStage SITE_VISIT_SCHEDULED: when the visit is booked for. Saved as the lead\'s site visit date, ' +
+      'with its visit status set to Scheduled.',
+  })
+  @IsOptional()
+  @IsDateString()
+  siteVisitAt?: string;
 }

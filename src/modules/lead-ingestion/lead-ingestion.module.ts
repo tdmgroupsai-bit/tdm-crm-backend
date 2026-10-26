@@ -9,6 +9,8 @@ import { LeadNotificationsService } from './services/lead-notifications.service'
 import { LeadProjectMatcherService } from './services/lead-project-matcher.service';
 import { LeadImportService } from './services/lead-import.service';
 import { LeadImportStorageService } from './services/lead-import-storage.service';
+import { LeadSiteVisitsService } from './services/lead-site-visits.service';
+import { SiteVisitPhotoStorageService } from './services/site-visit-photo-storage.service';
 
 @Module({
   controllers: [LeadsController, LeadsWebhookController],
@@ -21,6 +23,8 @@ import { LeadImportStorageService } from './services/lead-import-storage.service
     LeadProjectMatcherService,
     LeadImportService,
     LeadImportStorageService,
+    LeadSiteVisitsService,
+    SiteVisitPhotoStorageService,
   ],
   exports: [LeadsService, LeadAllocationService, LeadsWebhookService, LeadDedupService, LeadNotificationsService],
 })
