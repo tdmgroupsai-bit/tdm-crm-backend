@@ -1,6 +1,7 @@
 import { Body, Controller, Get, Param, Patch, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
+import { SessionOnly } from '../../../common/auth/session-only.decorator';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { Roles } from '../../../common/decorators/roles.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
@@ -38,12 +39,14 @@ export class EmployeesController {
   }
 
   @Patch('me/email')
+  @SessionOnly()
   @ApiOperation({ summary: "Change the caller's own login email (requires current password)" })
   changeMyEmail(@CurrentUser() actor: AuthenticatedUser, @Body() dto: ChangeEmailDto) {
     return this.employeesService.changeEmail(actor, dto);
   }
 
   @Patch('me/password')
+  @SessionOnly()
   @ApiOperation({ summary: "Change the caller's own password (requires current password)" })
   changeMyPassword(@CurrentUser() actor: AuthenticatedUser, @Body() dto: ChangePasswordDto) {
     return this.employeesService.changePassword(actor, dto);

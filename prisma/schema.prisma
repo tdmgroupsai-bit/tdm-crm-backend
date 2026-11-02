@@ -486,6 +486,7 @@ model User {
   directReports User[]  @relation("UserManager")
 
   refreshTokens            RefreshToken[]
+  personalAccessTokens     PersonalAccessToken[]
   assignedLeads            Lead[]                   @relation("LeadAssignee")
   leadImports              LeadImportBatch[]        @relation("LeadImportUploadedBy")
   // Uploads by another Manager that shared leads with this Manager's team.
@@ -576,6 +577,30 @@ model RefreshToken {
 // verify a User; organizationId is only set (and only acted on) for
 // ORG_ADMIN_VERIFY tokens, where consuming it also marks the Organization
 // verified.
+// Long-lived, revocable sign-in for apps acting for the user (the AI
+// connector). Only the SHA-256 of the token is stored; the token itself is
+// shown once, when it is created. Checked on every request, so it stops
+// working as soon as the user is deactivated or deleted or their
+// organization is suspended.
+model PersonalAccessToken {
+  id     String @id @default(uuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Shown to the user, e.g. "Claude"; also tags lead history as "via <name>".
+  name        String
+  tokenHash   String    @unique
+  // First characters of the token, so the user can tell tokens apart.
+  tokenPrefix String
+  expiresAt   DateTime
+  lastUsedAt  DateTime?
+  revokedAt   DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([userId])
+  @@map("personal_access_tokens")
+}
+
 model VerificationToken {
   id   String                @id @default(uuid())
   type VerificationTokenType

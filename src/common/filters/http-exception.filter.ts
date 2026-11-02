@@ -33,9 +33,13 @@ export class HttpExceptionFilter implements ExceptionFilter {
         error = (body.error as string) ?? exception.name;
       }
     } else if (exception instanceof Error) {
-      message = exception.message;
-      error = exception.name;
       this.logger.error(exception.message, exception.stack);
+      // Raw errors (Prisma, crypto…) can carry file paths and query details;
+      // in production they stay in the server log.
+      if (process.env.NODE_ENV !== 'production' || process.env.EXPOSE_ERROR_DETAILS === 'true') {
+        message = exception.message;
+        error = exception.name;
+      }
     }
 
     response.status(status).json({

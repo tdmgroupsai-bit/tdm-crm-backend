@@ -248,6 +248,7 @@ export class UserDeletionService {
 
       // --- Kill every way back in ----------------------------------------
       await tx.refreshToken.deleteMany({ where: { userId: id } });
+      await tx.personalAccessToken.deleteMany({ where: { userId: id } });
       await tx.verificationToken.deleteMany({ where: { userId: id } });
       await tx.passwordResetOtp.deleteMany({ where: { userId: id } });
       await tx.notification.deleteMany({ where: { userId: id } });

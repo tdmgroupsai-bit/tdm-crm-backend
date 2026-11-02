@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
+import { SessionOnly } from '../../../common/auth/session-only.decorator';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { Roles } from '../../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
@@ -64,6 +65,7 @@ export class PlatformIntegrationController {
   // it, needs to be resent). Keeping this apart from GET means the
   // secret is never returned on a routine page load.
   @Post(':id/reveal-secret')
+  @SessionOnly()
   revealSecret(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
     return this.platformIntegrationService.revealSecret(
       id,

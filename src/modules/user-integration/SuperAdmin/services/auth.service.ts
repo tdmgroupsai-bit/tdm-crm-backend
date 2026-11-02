@@ -13,6 +13,8 @@ import { PrismaService } from '../../../../prisma/prisma.service';
 import { MailService } from '../../../mail/mail.service';
 import { MailDeliveryException } from '../../../mail/mail-delivery.exception';
 import { VerificationService } from '../../../verification/verification.service';
+import { LoginRateLimiter } from '../../../../common/auth/login-rate-limiter.service';
+import { PersonalAccessTokenService } from '../../../../common/auth/personal-access-token.service';
 import { LoginDto } from '../dto/login.dto';
 import { RefreshTokenDto } from '../dto/refresh-token.dto';
 import { VerifyEmailDto } from '../dto/verify-email.dto';
@@ -47,6 +49,8 @@ export class AuthService {
     private readonly configService: ConfigService,
     private readonly mailService: MailService,
     private readonly verificationService: VerificationService,
+    private readonly rateLimiter: LoginRateLimiter,
+    private readonly personalAccessTokens: PersonalAccessTokenService,
   ) {}
 
   private hashOpaqueToken(token: string): string {
@@ -103,31 +107,42 @@ export class AuthService {
    * they may only authenticate through `superAdminLogin` (the hidden portal), even
    * with valid credentials, so the public /login page can never seat a super admin.
    */
-  async login(dto: LoginDto): Promise<TokenPair & { user: Partial<User> }> {
-    return this.authenticate(dto, (role) => role !== UserRole.SUPER_ADMIN);
+  async login(dto: LoginDto, ip?: string): Promise<TokenPair & { user: Partial<User> }> {
+    return this.authenticate(dto, (role) => role !== UserRole.SUPER_ADMIN, ip);
   }
 
   /** Super admin portal login — only SUPER_ADMIN accounts may authenticate here. */
-  async superAdminLogin(dto: LoginDto): Promise<TokenPair & { user: Partial<User> }> {
-    return this.authenticate(dto, (role) => role === UserRole.SUPER_ADMIN);
+  async superAdminLogin(dto: LoginDto, ip?: string): Promise<TokenPair & { user: Partial<User> }> {
+    return this.authenticate(dto, (role) => role === UserRole.SUPER_ADMIN, ip);
   }
 
   private async authenticate(
     dto: LoginDto,
     isRoleAllowed: (role: UserRole) => boolean,
+    ip?: string,
   ): Promise<TokenPair & { user: Partial<User> }> {
+    const email = dto.email.toLowerCase();
+    const { loginFailuresPerAccount: perAccount, loginFailuresPerIp: perIp } = this.rateLimiter;
+    // Checked before the password, so a paused account stays paused even for the right one.
+    this.rateLimiter.assertAllowed([perAccount, email], [perIp, ip]);
+    const failed = () => {
+      this.rateLimiter.record([perAccount, email], [perIp, ip]);
+      return new UnauthorizedException('Invalid email or password');
+    };
+
     const user = await this.prisma.user.findFirst({
-      where: { email: dto.email.toLowerCase(), isActive: true },
+      where: { email, isActive: true },
     });
 
     if (!user || !isRoleAllowed(user.role)) {
-      throw new UnauthorizedException('Invalid email or password');
+      throw failed();
     }
 
     const passwordMatches = await bcrypt.compare(dto.password, user.passwordHash);
     if (!passwordMatches) {
-      throw new UnauthorizedException('Invalid email or password');
+      throw failed();
     }
+    this.rateLimiter.clear(perAccount, email);
 
     if (!user.isVerified) {
       throw new UnauthorizedException('Please verify your account using the link emailed to you before logging in.');
@@ -252,7 +267,11 @@ export class AuthService {
    * outright mail failure, since otherwise the user waits for a code that is
    * never coming.
    */
-  async forgotPassword(dto: ForgotPasswordDto): Promise<{ success: boolean }> {
+  async forgotPassword(dto: ForgotPasswordDto, ip?: string): Promise<{ success: boolean }> {
+    const { resetsPerAccount, resetsPerIp } = this.rateLimiter;
+    this.rateLimiter.assertAllowed([resetsPerAccount, dto.email.toLowerCase()], [resetsPerIp, ip]);
+    this.rateLimiter.record([resetsPerAccount, dto.email.toLowerCase()], [resetsPerIp, ip]);
+
     // Checked before the lookup so an unconfigured mailer fails identically
     // for registered and unregistered emails, keeping the generic response
     // below meaningful.
@@ -287,7 +306,11 @@ export class AuthService {
     return { success: true };
   }
 
-  async resetPassword(dto: ResetPasswordDto): Promise<{ success: boolean }> {
+  async resetPassword(dto: ResetPasswordDto, ip?: string): Promise<{ success: boolean }> {
+    // Each OTP already allows only a few tries; this stops one IP from cycling through accounts.
+    this.rateLimiter.assertAllowed([this.rateLimiter.resetsPerIp, ip]);
+    this.rateLimiter.record([this.rateLimiter.resetsPerIp, ip]);
+
     const user = await this.prisma.user.findFirst({
       where: { email: dto.email.toLowerCase(), isActive: true, isDeleted: false },
     });
@@ -313,6 +336,7 @@ export class AuthService {
         where: { userId: user.id, revoked: false },
         data: { revoked: true },
       });
+      await this.personalAccessTokens.revokeAllForUser(user.id, tx);
 
       await tx.notification.create({
         data: {

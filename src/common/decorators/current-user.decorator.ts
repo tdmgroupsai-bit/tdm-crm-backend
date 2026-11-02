@@ -6,6 +6,10 @@ export interface AuthenticatedUser {
   email: string;
   role: UserRole;
   organizationId: string;
+  /** Set only when signed in with a personal access token (an app acting for the user). */
+  tokenId?: string;
+  /** That token's name, e.g. "Claude". */
+  via?: string;
 }
 
 export const CurrentUser = createParamDecorator(

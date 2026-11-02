@@ -1,6 +1,7 @@
 import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
+import { SessionOnly } from '../../../common/auth/session-only.decorator';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { Roles } from '../../../common/decorators/roles.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
@@ -9,9 +10,10 @@ import { DebugEventsQueryDto, SendTestMessageDto, SimulateInboundDto } from '../
 
 // WhatsApp Debug Console — Admin/Super Admin only, always scoped to the
 // caller's own organization. Never returns the access token, App Secret or
-// verify token.
+// verify token. Not for connected apps: normal sign-in only.
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
+@SessionOnly()
 @Controller('whatsapp/debug')
 export class WhatsAppDebugController {
   constructor(private readonly debugService: WhatsAppDebugService) {}

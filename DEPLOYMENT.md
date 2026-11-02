@@ -21,6 +21,7 @@ This document is written for the DevOps engineer deploying **`nestjs-crm-backend
 13. [Updating / redeploying](#13-updating--redeploying)
 14. [Known gaps to flag to the team](#14-known-gaps-to-flag-to-the-team)
 15. [Troubleshooting](#15-troubleshooting)
+16. [AI connector (Claude)](#16-ai-connector-claude)
 
 ---
 
@@ -107,6 +108,12 @@ Create `nestjs-crm-backend/.env` on the server (never commit this file — it's 
 | `CORS_ORIGINS` | **Yes** | `https://app.yourcrm.com` | Comma-separated, no spaces, no trailing slash on each origin. |
 | `META_GRAPH_API_VERSION` | No | `v20.0` | Meta Graph API version for WhatsApp Cloud API calls. |
 | `UPLOADS_DIR` | No | `/app/uploads` | Where uploaded project brochures are stored (in a `brochures/` subfolder). Defaults to `./uploads` under the app's working directory — `/app/uploads` in Docker, where the root `docker-compose.yml` mounts the `backend_uploads` volume. Must be persistent storage: files written anywhere else are lost on redeploy. |
+| `TRUST_PROXY` | No | `loopback, linklocal, uniquelocal` (default) | Whose `X-Forwarded-For` to believe for the caller's IP, which the sign-in rate limits count by. The default trusts the host and private networks: host Nginx and the AI connector on the Docker network. Set `false` if untrusted machines on a private network can reach the backend directly. |
+| `SWAGGER_ENABLED` | No | (unset) | API docs at `/api/docs` are **off when `NODE_ENV=production`** and on otherwise. `true`/`false` overrides. |
+| `EXPOSE_ERROR_DETAILS` | No | (unset) | In production, unexpected errors answer just "Internal server error" (details stay in the log). `true` shows the raw message, for debugging only. |
+| `LOGIN_MAX_FAILURES_PER_ACCOUNT` / `LOGIN_MAX_FAILURES_PER_IP` | No | `5` / `20` | Wrong passwords allowed per email / per IP in the window before sign-in answers 429. |
+| `PASSWORD_RESET_MAX_PER_ACCOUNT` / `PASSWORD_RESET_MAX_PER_IP` | No | `3` / `10` | Reset codes per email / reset requests per IP in the window. |
+| `AUTH_RATE_WINDOW_MINUTES` | No | `15` | The window for the four limits above. Counters are in memory (one backend process, see §12) and reset on restart. |
 
 **Do not** commit real values. Store the production `.env` via your secrets manager (e.g. Vault, 1Password, or the VPS's restricted-permission file system with `chmod 600`).
 
@@ -274,7 +281,8 @@ Run this on every deploy that includes new migrations, **before** restarting the
 - [ ] Database reachable only from the backend (not exposed publicly) — confirm port 5432 is not open in `ufw`/security group.
 - [ ] Run `npx prisma migrate deploy` and confirm it reports "No pending migrations" or lists the ones just applied.
 - [ ] Decide on the seed data (`prisma/seed.ts`): if run, it creates `superadmin@demorealty.com` / `SuperAdmin@123` and `admin@demorealty.com` / `Admin@123`. **Change these passwords immediately after first login in production**, or skip seeding and create the first `SUPER_ADMIN` via a one-off script/DB insert instead.
-- [ ] Confirm Swagger docs are reachable at `https://api.yourcrm.com/api/docs` — decide whether to leave this public or restrict it (e.g. IP allowlist in Nginx) since it documents the entire API surface.
+- [ ] Confirm Swagger docs are **not** reachable at `https://api.yourcrm.com/api/docs` (404): they are off in production unless `SWAGGER_ENABLED=true`.
+- [ ] `curl https://api.yourcrm.com/health` answers `{"ok":true}`.
 - [ ] Confirm only **one** instance of the backend process is running (see §12).
 - [ ] Set up log retention/rotation (see §11) and a backup schedule (see §10).
 
@@ -287,11 +295,9 @@ Run this on every deploy that includes new migrations, **before** restarting the
 
 ## 11. Monitoring, logs & health
 
-- **No `/health` endpoint currently exists** in the API. Before wiring this into a load balancer, uptime monitor, or orchestrator health check, either:
-  - add a minimal health endpoint (e.g. via `@nestjs/terminus`, checking DB connectivity), or
-  - use a basic TCP/HTTP check against `GET /` or any lightweight authenticated-but-cheap route, understanding it won't verify DB connectivity.
+- **`GET /health`** (public) answers `{"ok":true}` when the API and its database are up, and 503 when the database is unreachable. Use it for load balancers, uptime monitors and Docker health checks.
 - **Logs**: the app uses Nest's built-in `Logger` only (stdout) — no file logging, no Winston/Pino. Under Docker, rely on `docker compose logs` / the Docker log driver (configure `json-file` with `max-size`/`max-file`, or ship to your log aggregator). Under PM2, `pm2 logs` and PM2's built-in log rotation module (`pm2 install pm2-logrotate`).
-- **Uptime monitoring**: point an external uptime check (e.g. UptimeRobot, Better Uptime) at `https://api.yourcrm.com/api/docs` (200 response) until a real `/health` route exists.
+- **Uptime monitoring**: point an external uptime check (e.g. UptimeRobot, Better Uptime) at `https://api.yourcrm.com/health`. Not `/api/docs`: that is off in production now.
 - **Postgres**: the Compose file already defines a `pg_isready` healthcheck; alert on container restarts.
 
 ## 12. Scaling notes — cron jobs & single-instance constraint
@@ -335,8 +341,8 @@ There is no CI/CD pipeline in the repo (no `.github/workflows`) — deploys are 
 
 These are current, real gaps in the codebase — not deployment mistakes — worth acknowledging up front so they aren't discovered as production incidents:
 
-- No rate limiting (no `@nestjs/throttler`), no Helmet security headers, no CSRF protection at the application layer — mitigate at the Nginx/WAF layer (e.g. `limit_req` on `/auth/*` and the two `/webhooks/*` paths).
-- No `/health` endpoint (see §11).
+- Rate limiting covers sign-in and password reset only (in memory, see §4). Other routes have none, and there are no Helmet security headers or CSRF protection at the application layer. Mitigate at the Nginx/WAF layer (e.g. `limit_req` on the two `/webhooks/*` paths).
+- Docker publishes `3000:3000` on every interface, and Docker's port rules **bypass `ufw`**. If host Nginx is the only client, change it to `127.0.0.1:3000:3000` in `docker-compose.yml`.
 - No automated test suite — there is no CI gate to catch regressions before deploy.
 - Webhook endpoints (`/webhooks/leads/:token`, `/webhooks/whatsapp/:slug`) rely on an unguessable URL rather than a signed-request scheme; treat the token/slug values as secrets and rotate them (via the app's "reveal secret" endpoints) if ever leaked in logs or screenshots.
 - Background cron jobs are in-process (§12) — a hard blocker to naive horizontal scaling.
@@ -353,3 +359,31 @@ These are current, real gaps in the codebase — not deployment mistakes — wor
 | Portal/Meta webhook calls fail or 404 | `WEBHOOK_BASE_URL` wrong, or Nginx not proxying the exact path | Recreate the integration in-app to get the current expected URL; verify with `curl` from outside the VPS |
 | Attendance/notification jobs firing multiple times a day/interval | More than one backend instance running the same cron | Reduce to a single instance (§12) |
 | 401 on every authenticated request right after deploy | `JWT_ACCESS_SECRET` changed (e.g. rotated) | Expected — all existing access tokens are invalidated; users must log in again |
+
+## 16. AI connector (Claude)
+
+The AI connector lets people use the CRM from Claude (and later ChatGPT and Gemini) **as themselves**: it signs them in on its own page and calls this API with their own rights. It lives in the separate `tdm-crm-skill` repo, cloned next to this one, and runs as the `connector` service of the root `docker-compose.yml`. Claude connects to `https://ai.rcrm.tdmgroups.com/mcp`.
+
+### What the backend provides for it
+
+- **Personal access tokens** (`tdm_pat_…`): table `personal_access_tokens` (migration `20261102000000_personal_access_tokens`) and routes `POST /auth/personal-access-tokens`, `GET /auth/personal-access-tokens` and `DELETE /auth/personal-access-tokens/:id` (`current` = the token in use). The connector gets one right after the user signs in on its page, then closes that sign-in session. Tokens:
+  - are accepted wherever a normal access token is, with the same roles and rules;
+  - last 90 days, and a user has at most 20 working ones (beyond that the least recently used is revoked);
+  - are checked on **every** request, so they stop at once when the user is deactivated, deleted or unverified, or their organization is suspended;
+  - are revoked by a password reset and by disconnecting in the AI app;
+  - are stored only as a SHA-256 hash, and Super Admins can't have them.
+- **Sign-in-only routes** (`@SessionOnly()`) refuse tokens with 403: changing your password or email, connecting or updating WhatsApp, revealing the WhatsApp verify token or a lead-portal secret, the WhatsApp debug console, and creating tokens.
+- **No secrets for connected apps:** responses to token requests leave out webhook URLs and secrets, verify tokens, access tokens and similar fields.
+- **Audit:** lead history written through a token has `metadata.via` set to the app's name (e.g. "Claude").
+- **Sign-in rate limits** (§4) cover the connector's sign-in page too, because it forwards each person's IP.
+
+### Deploy
+
+1. Apply the migration (§8): `docker compose exec backend npx prisma migrate deploy`. It only creates the new table.
+2. DNS: an A record for `ai.rcrm.tdmgroups.com` pointing at this server.
+3. Root `.env`: `CONNECTOR_SECRET` from `openssl rand -hex 32` (back it up; changing it disconnects everyone) and `COMPOSE_PROFILES=connector` (or pass `--profile connector` to every `docker compose` command). Optional: `CONNECTOR_PUBLIC_URL`, and `CONNECTOR_TOOL_MODE` (`catalog`, the default, keeps each message small).
+4. Clone the `tdm-crm-skill` repo into `tdm-crm-skill/` next to `docker-compose.yml`, then `docker compose up -d --build`.
+5. Nginx: install `nginx/ai.rcrm.tdmgroups.com.conf` (instructions inside), then `sudo certbot --nginx -d ai.rcrm.tdmgroups.com`.
+6. Check: `curl https://ai.rcrm.tdmgroups.com/health` shows `"crm":"up"`. Then in Claude: Settings → Connectors → Add custom connector → `https://ai.rcrm.tdmgroups.com/mcp`, sign in, and ask "Who am I in the CRM?".
+
+The connector refuses to start in production without `CONNECTOR_SECRET`, an `https://` `PUBLIC_URL` and `CRM_API_URL` (compose sets the last two). It keeps its state (registered apps, connections, encrypted tokens) in the `connector_data` volume. Back that up with the key; if it's lost, everyone just reconnects.

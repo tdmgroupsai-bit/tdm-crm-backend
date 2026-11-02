@@ -3,6 +3,8 @@ import { ConfigModule } from '@nestjs/config';
 import { ScheduleModule } from '@nestjs/schedule';
 import { PrismaModule } from './prisma/prisma.module';
 import { UserDeletionModule } from './common/services/user-deletion.module';
+import { AuthTokensModule } from './common/auth/auth-tokens.module';
+import { HealthModule } from './common/health/health.module';
 import { UserIntegrationModule } from './modules/user-integration/user-integration.module';
 import { LeadIngestionModule } from './modules/lead-ingestion/lead-ingestion.module';
 import { EmployeeManagementModule } from './modules/employee-management/employee-management.module';
@@ -20,6 +22,8 @@ import { CallTrackingModule } from './modules/call-tracking/call-tracking.module
     ConfigModule.forRoot({ isGlobal: true, envFilePath: '.env' }),
     ScheduleModule.forRoot(),
     PrismaModule,
+    AuthTokensModule,
+    HealthModule,
     UserDeletionModule,
     MailModule,
     VerificationModule,

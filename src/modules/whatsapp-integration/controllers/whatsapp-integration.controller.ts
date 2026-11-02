@@ -1,6 +1,7 @@
 import { Body, Controller, Delete, Get, Patch, Post, UseGuards } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
+import { SessionOnly } from '../../../common/auth/session-only.decorator';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { Roles } from '../../../common/decorators/roles.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
@@ -19,7 +20,9 @@ export class WhatsAppIntegrationController {
   // Validates WABA ID + Phone Number ID + Access Token against Meta live
   // before saving anything. On success, returns the generated webhook URL +
   // verify token (shown once here, then only via reveal-verify-token).
+  // Takes and returns secrets, as do reveal-verify-token and update: normal sign-in only.
   @Post()
+  @SessionOnly()
   connect(@Body() dto: ConnectWhatsAppIntegrationDto, @CurrentUser() user: AuthenticatedUser) {
     return this.service.connect(user.organizationId, dto);
   }
@@ -36,6 +39,7 @@ export class WhatsAppIntegrationController {
   }
 
   @Post('reveal-verify-token')
+  @SessionOnly()
   revealVerifyToken(@CurrentUser() user: AuthenticatedUser) {
     return this.service.revealVerifyToken(user.organizationId);
   }
@@ -43,6 +47,7 @@ export class WhatsAppIntegrationController {
   // Also how a rotated/expired access token gets replaced — re-validated
   // live against Meta before the new one is saved.
   @Patch()
+  @SessionOnly()
   update(@Body() dto: UpdateWhatsAppIntegrationDto, @CurrentUser() user: AuthenticatedUser) {
     return this.service.update(user.organizationId, dto);
   }
