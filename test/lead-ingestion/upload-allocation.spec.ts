@@ -144,7 +144,7 @@ describe('sharing an uploaded sheet', () => {
 describe('who an upload may be shared with', () => {
   const ADMIN = { userId: 'admin', organizationId: 'org-1', role: 'ADMIN' };
   const MANAGER = { userId: 'm-a', organizationId: 'org-1', role: 'MANAGER' };
-  const service = new LeadImportService(new FakePrisma() as never, null as never, null as never, null as never, null as never);
+  const service = new LeadImportService(new FakePrisma() as never, null as never, null as never, null as never);
   const resolve = async (actor: Row, request: Row) => {
     const { mode, managers } = await (service as any).resolveAllocation(actor, request);
     return { mode, managerIds: managers.map((m: Row) => m.id) };
@@ -263,7 +263,7 @@ describe('telling people about an upload', () => {
 describe('a custom split', () => {
   const ADMIN = { userId: 'admin', organizationId: 'org-1', role: 'ADMIN' };
   const MANAGER = { userId: 'm-a', organizationId: 'org-1', role: 'MANAGER' };
-  const service = new LeadImportService(new FakePrisma() as never, null as never, null as never, null as never, null as never);
+  const service = new LeadImportService(new FakePrisma() as never, null as never, null as never, null as never);
   const resolve = (actor: Row, customAllocations: unknown, extra: Row = {}) =>
     (service as any).resolveAllocation(actor, {
       allocationMode: 'CUSTOM',
