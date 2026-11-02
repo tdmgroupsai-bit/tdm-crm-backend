@@ -81,8 +81,8 @@ export interface ReEnquiryResult {
 
 /**
  * One person = one lead per organization. Every lead-creation path (portal
- * webhooks, manual entry, WhatsApp, Excel upload) checks here first by
- * phone number — any of the lead's numbers — and,
+ * webhooks, manual entry, WhatsApp) checks here first by phone number — any
+ * of the lead's numbers — and,
  * on a match, records the repeat enquiry on the existing lead instead of
  * saving a duplicate:
  *  - open (New / Assigned / In progress): timeline note + assignee notified

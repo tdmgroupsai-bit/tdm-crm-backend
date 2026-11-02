@@ -18,7 +18,7 @@ import { uploadedFileName } from '../../../common/utils/upload.util';
 import { INDIVIDUAL_CONTRIBUTOR_ROLES } from '../../../common/utils/lead-scope.util';
 import { LeadAllocationService, QuotaSplitter, UploadQuota, UploadSplitter } from './lead-allocation.service';
 import { LeadImportStorageService, SHEET_MIME_TYPES } from './lead-import-storage.service';
-import { alternatePhoneFields, formatLeadNumber, formatSourceLabel, LeadDedupService, normalizePhones } from './lead-dedup.service';
+import { alternatePhoneFields, formatSourceLabel, normalizePhones } from './lead-dedup.service';
 import { BulkAllocationRow, LeadNotificationsService } from './lead-notifications.service';
 import {
   CellInput,
@@ -50,7 +50,7 @@ import {
 /** One row's outcome worth telling the uploader about. */
 export interface ImportIssue {
   row: number;
-  /** error: not imported · duplicate: already in the CRM, skipped · warning: imported, but a value was left blank */
+  /** error: not imported · duplicate: already in the CRM, skipped (older uploads only) · warning: imported, but a value was left blank */
   level: 'error' | 'duplicate' | 'warning';
   message: string;
 }
@@ -121,16 +121,18 @@ const NOBODY_AVAILABLE: Record<LeadImportAllocationMode, string> = {
 };
 
 const MAX_CUSTOM_RECIPIENTS = 200;
-// Phone numbers looked up per query when counting a sheet's duplicates.
-const DEDUP_LOOKUP_CHUNK = 1000;
 
 /**
  * "Upload leads from Excel", for Admins and Managers: the file is read and
  * checked up front (a bad file is rejected before anything is saved) and
  * kept on disk for the Admin to download later, then its rows are imported
- * in the background — each one deduplicated by phone number and marked as
- * provided by the uploader — while the uploader's screen polls the batch for
- * progress.
+ * in the background — each one marked as provided by the uploader — while
+ * the uploader's screen polls the batch for progress.
+ *
+ * Unlike the other ways leads come in, a sheet is not checked for numbers
+ * already in the CRM (or repeated within the sheet): every readable row
+ * becomes a lead. `duplicateCount` stays on the batch and the preview, always
+ * 0 for new uploads, so older uploads and clients still read the same.
  *
  * The uploader chooses who gets the leads: every Manager's presales team;
  * specific Managers — each of whom gets an equal share, kept to themselves
@@ -145,7 +147,6 @@ export class LeadImportService implements OnModuleInit {
   constructor(
     private readonly prisma: PrismaService,
     private readonly allocationService: LeadAllocationService,
-    private readonly dedupService: LeadDedupService,
     private readonly leadNotifications: LeadNotificationsService,
     private readonly storage: LeadImportStorageService,
   ) {}
@@ -158,7 +159,7 @@ export class LeadImportService implements OnModuleInit {
         status: LeadImportStatus.FAILED,
         completedAt: new Date(),
         error:
-          'The server restarted before this upload finished. Upload the file again — leads that were already imported will be skipped as duplicates.',
+          'The server restarted before this upload finished. Leads already imported from it are in the CRM — remove those rows before uploading the file again, or they will be added twice.',
       },
     });
     if (count > 0) {
@@ -168,8 +169,7 @@ export class LeadImportService implements OnModuleInit {
 
   /**
    * Counts what a sheet holds before it's uploaded, so the uploader can
-   * decide who gets how many: rows that would become new leads, rows whose
-   * number is already in the CRM (or repeats an earlier row), and rows that
+   * decide who gets how many: rows that would become new leads and rows that
    * can't be read. Nothing is saved.
    */
   async previewImport(actor: AuthenticatedUser, file: Express.Multer.File | undefined) {
@@ -177,48 +177,13 @@ export class LeadImportService implements OnModuleInit {
     const sheet = await this.parseFile(buffer, ext);
     const projectIdByName = await this.projectIdsByName(actor.organizationId);
 
-    let invalidCount = 0;
-    let duplicateCount = 0;
-    const seen = new Set<string>();
-    const candidates: string[][] = [];
-    for (const row of sheet.rows) {
-      const { fields, error } = this.toLeadFields(row, projectIdByName);
-      if (error || !fields) {
-        invalidCount++;
-        continue;
-      }
-      const phoneKeys = normalizePhones([fields.phone, ...fields.alternatePhones]);
-      if (phoneKeys.some((key) => seen.has(key))) {
-        duplicateCount++;
-        continue;
-      }
-      phoneKeys.forEach((key) => seen.add(key));
-      candidates.push(phoneKeys);
-    }
-
-    const inCrm = new Set<string>();
-    const allKeys = [...seen];
-    for (let i = 0; i < allKeys.length; i += DEDUP_LOOKUP_CHUNK) {
-      const chunk = allKeys.slice(i, i + DEDUP_LOOKUP_CHUNK);
-      const existing = await this.prisma.lead.findMany({
-        where: {
-          organizationId: actor.organizationId,
-          OR: [{ phoneNormalized: { in: chunk } }, { alternatePhonesNormalized: { hasSome: chunk } }],
-        },
-        select: { phoneNormalized: true, alternatePhonesNormalized: true },
-      });
-      for (const lead of existing) {
-        if (lead.phoneNormalized) inCrm.add(lead.phoneNormalized);
-        lead.alternatePhonesNormalized.forEach((key) => inCrm.add(key));
-      }
-    }
-    const alreadyInCrm = candidates.filter((keys) => keys.some((key) => inCrm.has(key))).length;
+    const invalidCount = sheet.rows.filter((row) => !this.toLeadFields(row, projectIdByName).fields).length;
 
     return {
       fileName,
       totalRows: sheet.rows.length,
-      newLeadCount: candidates.length - alreadyInCrm,
-      duplicateCount: duplicateCount + alreadyInCrm,
+      newLeadCount: sheet.rows.length - invalidCount,
+      duplicateCount: 0,
       invalidCount,
       ignoredColumns: sheet.ignoredColumns,
     };
@@ -542,7 +507,7 @@ export class LeadImportService implements OnModuleInit {
       'Enter one lead per row on the Leads sheet, starting right under the header row.',
       'A lead with more than one mobile number: put them all in the Mobile No. cell separated by commas, e.g. "9876543210, 9123456789". The first is the main number; the others are saved as alternate numbers of the same lead.',
       'Keep the Mobile No. column formatted as Text (Home → Number → Text) — otherwise Excel reads comma-separated numbers as one long number and the digits are lost.',
-      'A lead whose mobile number (any of them) is already in the CRM is skipped, not duplicated.',
+      'Every row is imported as a new lead, even when its mobile number is already in the CRM or repeated in the sheet — remove any rows you don’t want added again.',
       'Leads are marked as provided by you. When uploading, you choose who gets them: every manager’s presales team, or specific managers — each picked manager gets an equal share, kept to themselves or spread across themselves and their team; or a custom split, where you say how many leads each person gets.',
       `Up to ${MAX_IMPORT_ROWS.toLocaleString('en-IN')} leads and 10 MB per file. Columns not listed above are ignored.`,
     ]) {
@@ -677,7 +642,6 @@ export class LeadImportService implements OnModuleInit {
               : { ids: managerIds, withTeams: mode === LeadImportAllocationMode.MANAGERS_AND_TEAMS },
           );
       const projectIdByName = await this.projectIdsByName(organizationId);
-      const rowByPhone = new Map<string, number>();
       let lastFlush = Date.now();
 
       for (const row of sheet.rows) {
@@ -689,27 +653,9 @@ export class LeadImportService implements OnModuleInit {
             continue;
           }
 
-          // Every number on the row — main and alternates — is checked, both
-          // against earlier rows of this sheet and against leads already saved.
+          // No duplicate check here: a number already in the CRM, or repeated
+          // in the sheet, still becomes a lead of its own.
           const phoneKeys = normalizePhones([fields.phone, ...fields.alternatePhones]);
-          const earlierRow = phoneKeys.map((key) => rowByPhone.get(key)).find((r) => r !== undefined);
-          if (earlierRow) {
-            counts.duplicateCount++;
-            addIssue({ row: row.rowNumber, level: 'duplicate', message: `Same mobile number as row ${earlierRow} — skipped` });
-            continue;
-          }
-          phoneKeys.forEach((key) => rowByPhone.set(key, row.rowNumber));
-
-          const existing = await this.dedupService.findExistingByPhone(organizationId, phoneKeys);
-          if (existing) {
-            counts.duplicateCount++;
-            addIssue({
-              row: row.rowNumber,
-              level: 'duplicate',
-              message: `Already in the CRM as ${formatLeadNumber(existing.leadNumber)} (${existing.fullName}) — skipped`,
-            });
-            continue;
-          }
 
           warnings.forEach(addIssue);
           const assignee = splitter.next() ?? fallbackAssignee;
@@ -776,7 +722,7 @@ export class LeadImportService implements OnModuleInit {
     } catch (error) {
       this.logger.error(`Lead import ${batchId} stopped part-way: ${error}`);
       failure =
-        'Something went wrong part-way through this upload. Upload the file again — leads that were already imported will be skipped as duplicates.';
+        'Something went wrong part-way through this upload. Leads already imported from it are in the CRM — remove those rows before uploading the file again, or they will be added twice.';
     }
 
     const allocationRows = [...allocation.values()].sort(
