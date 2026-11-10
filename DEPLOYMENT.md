@@ -100,7 +100,7 @@ Create `nestjs-crm-backend/.env` on the server (never commit this file — it's 
 | `JWT_ACCESS_SECRET` | **Yes** | 64-char hex from `openssl rand -hex 32` | Falls back to an insecure dev default if unset — **must** be overridden. |
 | `JWT_ACCESS_EXPIRES_IN` | No | `15m` | Access token lifetime. |
 | `JWT_REFRESH_SECRET` | Reserved | any value | Present in config for forward-compat; not currently read by the auth flow (refresh tokens are opaque, SHA-256-hashed random values, not JWTs). Set it anyway to a random value. |
-| `JWT_REFRESH_EXPIRES_IN` | No | `7d` | Refresh token lifetime. |
+| `JWT_REFRESH_EXPIRES_IN` | No | `365d` | Refresh token lifetime. Sliding: every refresh starts it again, so only this long without opening the CRM ends a session. |
 | `PORT` | No | `3000` | Internal port the app listens on. |
 | `NODE_ENV` | Recommended | `production` | |
 | `CREDENTIALS_ENCRYPTION_KEY` | **Yes** | 64-char hex from `openssl rand -hex 32` | AES-256-GCM key used to encrypt WhatsApp access tokens at rest. **App throws at startup if missing or the wrong length** — generate and store it in your secrets manager; losing/rotating it will make previously-encrypted WhatsApp tokens undecryptable, forcing orgs to reconnect WhatsApp. |
@@ -184,7 +184,7 @@ DATABASE_URL=postgresql://crm_user:STRONG_PASSWORD@localhost:5432/crm_db?schema=
 JWT_ACCESS_SECRET=...
 JWT_ACCESS_EXPIRES_IN=15m
 JWT_REFRESH_SECRET=...
-JWT_REFRESH_EXPIRES_IN=7d
+JWT_REFRESH_EXPIRES_IN=365d
 PORT=3000
 NODE_ENV=production
 CREDENTIALS_ENCRYPTION_KEY=...

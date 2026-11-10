@@ -23,6 +23,9 @@ import { ResetPasswordDto } from '../dto/reset-password.dto';
 
 const SALT_ROUNDS = 12;
 
+/** Sliding: every refresh issues a token good for this long again, so only a year without opening the CRM ends a session. */
+const DEFAULT_REFRESH_EXPIRES_IN = '365d';
+
 /**
  * Reset codes only reach the user by email, so a broken mailer means the
  * password genuinely cannot be changed right now. Saying so beats the old
@@ -72,12 +75,16 @@ export class AuthService {
     );
   }
 
-  private async issueRefreshToken(userId: string): Promise<string> {
+  /**
+   * Refresh tokens are `<userId>.<random>`, plus `.<id of the token it replaced>`
+   * once rotated. The whole string is hashed, so that last part can't be swapped.
+   */
+  private async issueRefreshToken(userId: string, replacesId?: string): Promise<string> {
     const random = crypto.randomBytes(48).toString('hex');
-    const rawToken = `${Buffer.from(userId).toString('base64url')}.${random}`;
+    const rawToken = [Buffer.from(userId).toString('base64url'), random, replacesId].filter(Boolean).join('.');
     const tokenHash = this.hashOpaqueToken(rawToken);
 
-    const refreshExpiresIn = this.configService.get<string>('JWT_REFRESH_EXPIRES_IN', '7d');
+    const refreshExpiresIn = this.configService.get<string>('JWT_REFRESH_EXPIRES_IN', DEFAULT_REFRESH_EXPIRES_IN);
     const expiresAt = new Date(Date.now() + this.parseDurationMs(refreshExpiresIn));
 
     await this.prisma.refreshToken.create({
@@ -91,10 +98,17 @@ export class AuthService {
     return rawToken;
   }
 
+  /** Null for anything that isn't `<userId>.<random>` or `<userId>.<random>.<replaced token id>`. */
+  private parseRefreshToken(rawToken: string): { userId: string; replacesId?: string } | null {
+    const parts = rawToken.split('.');
+    if (parts.length !== 2 && parts.length !== 3) return null;
+    return { userId: Buffer.from(parts[0], 'base64url').toString('utf-8'), replacesId: parts[2] };
+  }
+
   private parseDurationMs(duration: string): number {
     const match = /^(\d+)([smhd])$/.exec(duration.trim());
     if (!match) {
-      return 7 * 24 * 60 * 60 * 1000;
+      return this.parseDurationMs(DEFAULT_REFRESH_EXPIRES_IN);
     }
     const value = parseInt(match[1], 10);
     const unit = match[2];
@@ -167,17 +181,11 @@ export class AuthService {
   }
 
   async refresh(dto: RefreshTokenDto): Promise<TokenPair> {
-    const parts = dto.refreshToken.split('.');
-    if (parts.length !== 2) {
+    const parsed = this.parseRefreshToken(dto.refreshToken);
+    if (!parsed) {
       throw new UnauthorizedException('Malformed refresh token');
     }
-
-    let userId: string;
-    try {
-      userId = Buffer.from(parts[0], 'base64url').toString('utf-8');
-    } catch {
-      throw new UnauthorizedException('Malformed refresh token');
-    }
+    const { userId, replacesId } = parsed;
 
     const tokenHash = this.hashOpaqueToken(dto.refreshToken);
 
@@ -194,14 +202,19 @@ export class AuthService {
       throw new UnauthorizedException('User no longer active');
     }
 
-    // Rotate: revoke the used token and issue a fresh pair.
-    await this.prisma.refreshToken.update({
-      where: { id: storedToken.id },
-      data: { revoked: true },
-    });
+    // Rotate, but leave the presented token working until its replacement is
+    // used: if this reply never reaches the browser (laptop asleep, Wi-Fi drop,
+    // tab closed mid-request) the browser can try again with the token it still
+    // has, instead of being logged out. Using a replacement ends the token it replaced.
+    if (replacesId) {
+      await this.prisma.refreshToken.updateMany({
+        where: { id: replacesId, userId, revoked: false },
+        data: { revoked: true },
+      });
+    }
 
     const accessToken = this.generateAccessToken(user);
-    const refreshToken = await this.issueRefreshToken(user.id);
+    const refreshToken = await this.issueRefreshToken(user.id, storedToken.id);
 
     return {
       accessToken,
@@ -211,17 +224,25 @@ export class AuthService {
   }
 
   async logout(dto: RefreshTokenDto): Promise<{ success: boolean }> {
-    const parts = dto.refreshToken.split('.');
-    if (parts.length !== 2) {
+    const parsed = this.parseRefreshToken(dto.refreshToken);
+    if (!parsed) {
       throw new BadRequestException('Malformed refresh token');
     }
-    const userId = Buffer.from(parts[0], 'base64url').toString('utf-8');
+    const { userId, replacesId } = parsed;
     const tokenHash = this.hashOpaqueToken(dto.refreshToken);
 
     const result = await this.prisma.refreshToken.updateMany({
       where: { userId, tokenHash, revoked: false },
       data: { revoked: true },
     });
+
+    // The token this one replaced still works until this one is used, so end it too.
+    if (result.count > 0 && replacesId) {
+      await this.prisma.refreshToken.updateMany({
+        where: { id: replacesId, userId, revoked: false },
+        data: { revoked: true },
+      });
+    }
 
     return { success: result.count > 0 };
   }

@@ -109,7 +109,7 @@ Every tenant-owned table carries an `organizationId` for multi-tenant isolation,
 
 - **Login**: `POST /auth/login` (staff) and `POST /auth/super-admin/login` (platform super-admins only) verify email + bcrypt password hash and issue:
   - a short-lived **JWT access token** (default `15m`), claims: `sub`, `email`, `role`, `organizationId`;
-  - an opaque **refresh token** (random bytes, SHA-256 hashed and stored in `RefreshToken`, default `7d`, one-time rotation).
+  - an opaque **refresh token** (random bytes, SHA-256 hashed and stored in `RefreshToken`, default `365d`, sliding; rotated on every refresh, and the old token keeps working until its replacement is first used, so a lost refresh reply never logs the user out).
 - **Every protected request** sends `Authorization: Bearer <access-token>`; `JwtAuthGuard` verifies it and `RolesGuard` checks the route's `@Roles(...)` metadata against `request.user.role`.
 - **Role hierarchy & account provisioning** (`UsersService.CREATION_MATRIX`):
 
@@ -294,7 +294,7 @@ See [DEPLOYMENT.md](DEPLOYMENT.md#environment-variables-reference) for the full 
 | `JWT_ACCESS_SECRET` | Yes | Signs JWT access tokens |
 | `JWT_ACCESS_EXPIRES_IN` | No (default `15m`) | Access token lifetime |
 | `JWT_REFRESH_SECRET` | Reserved | Not currently read by code (refresh tokens are opaque, not JWT) — kept for forward compatibility |
-| `JWT_REFRESH_EXPIRES_IN` | No (default `7d`) | Refresh token lifetime |
+| `JWT_REFRESH_EXPIRES_IN` | No (default `365d`) | Refresh token lifetime (sliding) |
 | `PORT` | No (default `3000`) | HTTP listen port |
 | `NODE_ENV` | Recommended | `production` in prod |
 | `CREDENTIALS_ENCRYPTION_KEY` | Yes | 32-byte AES-256-GCM key (hex/base64) — app **fails to start** without a valid one |
