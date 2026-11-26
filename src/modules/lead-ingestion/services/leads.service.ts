@@ -16,13 +16,21 @@ import {
   LeadStatus,
   LeadTemperature,
   Prisma,
+  TaskType,
   UserRole,
   VisitStatus,
 } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { formatBusinessDateTime } from '../../../common/utils/business-date.util';
-import { leadVisibilityWhere, managerLeadScope } from '../../../common/utils/lead-scope.util';
+import {
+  extraProjectTeamWhere,
+  handedOverByWhere,
+  hasFullLeadAccess,
+  leadReadableWhere,
+  leadVisibilityWhere,
+  managerLeadScope,
+} from '../../../common/utils/lead-scope.util';
 import { CreateLeadManualDto } from '../dto/create-lead-manual.dto';
 import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
@@ -32,6 +40,7 @@ import { allocationPoolFor, LeadAllocationService, projectTeamActionNeeded } fro
 import { LeadProjectMatcherService } from './lead-project-matcher.service';
 import { alternatePhoneFields, formatLeadNumber, formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
 import { LeadChangeActor, LeadFieldChange, LeadNotificationsService } from './lead-notifications.service';
+import { LeadAutoTasksService } from './lead-auto-tasks.service';
 
 /**
  * Leads someone keyed in by hand or brought in from an Excel sheet — the
@@ -110,6 +119,27 @@ const IMPORT_BATCH_SUMMARY = {
   },
 } satisfies Prisma.LeadImportBatchDefaultArgs;
 
+// A project as shown with a lead: its location drives the location filter.
+const PROJECT_SUMMARY = { select: { id: true, name: true, location: true } } satisfies Prisma.ProjectDefaultArgs;
+
+// The extra projects a lead is also interested in, oldest first.
+const INTERESTED_PROJECTS = {
+  select: { project: PROJECT_SUMMARY },
+  orderBy: { createdAt: 'asc' },
+} satisfies Prisma.Lead$interestedProjectsArgs;
+
+type ProjectSummary = { id: string; name: string; location: string | null };
+
+/** Swaps the join rows for the projects themselves: `interestedProjects: [{ id, name, location }]`. */
+function flattenInterestedProjects<T extends { interestedProjects: { project: ProjectSummary }[] }>(
+  lead: T,
+): Omit<T, 'interestedProjects'> & { interestedProjects: ProjectSummary[] } {
+  return { ...lead, interestedProjects: lead.interestedProjects.map((i) => i.project) };
+}
+
+const sameTime = (a: Date | null | undefined, b: Date | null | undefined) =>
+  (a?.getTime() ?? null) === (b?.getTime() ?? null);
+
 @Injectable()
 export class LeadsService {
   private readonly logger = new Logger(LeadsService.name);
@@ -120,6 +150,7 @@ export class LeadsService {
     private readonly dedupService: LeadDedupService,
     private readonly leadNotifications: LeadNotificationsService,
     private readonly projectMatcher: LeadProjectMatcherService,
+    private readonly autoTasks: LeadAutoTasksService,
   ) {}
 
   /**
@@ -151,6 +182,7 @@ export class LeadsService {
         throw new BadRequestException('projectId does not reference a project in your organization');
       }
     }
+    const otherProjects = await this.resolveOtherProjects(actor.organizationId, dto.otherProjectIds ?? [], dto.projectId ?? null);
 
     let assignedToId: string | null = dto.assignedToId ?? null;
     const selfAssigned = assignedToId === actor.userId;
@@ -190,8 +222,13 @@ export class LeadsService {
         referredByName: dto.referredByName,
         referredByEmail: dto.referredByEmail,
         referredByPhone: dto.referredByPhone,
+        interestedProjects: { create: otherProjects.map((p) => ({ projectId: p.id })) },
       },
     });
+
+    if (dto.assignedToId && !selfAssigned) {
+      await this.recordHandovers([lead.id], actor.userId);
+    }
 
     await this.prisma.leadActivityLog.create({
       data: {
@@ -336,6 +373,7 @@ export class LeadsService {
     });
 
     await this.prisma.leadActivityLog.create({ data: this.assignmentLog(actor, lead, target) });
+    await this.afterHandover(actor, [leadId], target.id);
 
     await this.leadNotifications.notifyAssigned(updated, {
       how: `assigned by ${actor.email}`,
@@ -401,6 +439,11 @@ export class LeadsService {
         },
         { timeout: BULK_TX_TIMEOUT_MS },
       );
+      await this.afterHandover(
+        actor,
+        toAssign.map((l) => l.id),
+        target.id,
+      );
 
       await this.leadNotifications.notifyBulkAssigned({
         organizationId: actor.organizationId,
@@ -413,6 +456,50 @@ export class LeadsService {
     }
 
     return { attempted: ids.length, assigned: toAssign.length, skipped };
+  }
+
+  /**
+   * After leads move to `assigneeId`: the one who moved them keeps view-only
+   * access (unless they kept the leads themselves), and the leads' open
+   * follow-up / site-visit To-Do tasks go to the new assignee.
+   */
+  private async afterHandover(actor: AuthenticatedUser, leadIds: string[], assigneeId: string): Promise<void> {
+    if (assigneeId !== actor.userId) {
+      await this.recordHandovers(leadIds, actor.userId);
+    }
+    await this.autoTasks.moveToAssignee(leadIds, assigneeId);
+  }
+
+  /** Notes that `userId` handed these leads over (see LeadHandover). */
+  private async recordHandovers(leadIds: string[], userId: string): Promise<void> {
+    const now = new Date();
+    for (const chunk of chunked(leadIds)) {
+      await this.prisma.leadHandover.createMany({
+        data: chunk.map((leadId) => ({ leadId, userId, firstHandedAt: now, lastHandedAt: now })),
+        skipDuplicates: true,
+      });
+      await this.prisma.leadHandover.updateMany({
+        where: { userId, leadId: { in: chunk } },
+        data: { lastHandedAt: now },
+      });
+    }
+  }
+
+  /**
+   * The org's projects behind `ids`, without repeats or the lead's main
+   * project (it's already the lead's project). Throws if any isn't the org's.
+   */
+  private async resolveOtherProjects(organizationId: string, ids: string[], mainProjectId: string | null) {
+    const wanted = [...new Set(ids)].filter((id) => id !== mainProjectId);
+    if (wanted.length === 0) return [];
+    const projects = await this.prisma.project.findMany({
+      where: { id: { in: wanted }, organizationId },
+      select: { id: true, name: true },
+    });
+    if (projects.length !== wanted.length) {
+      throw new BadRequestException('otherProjectIds must only reference projects in your organization');
+    }
+    return wanted.map((id) => projects.find((p) => p.id === id)!);
   }
 
   private assertCanAssign(actor: AuthenticatedUser): void {
@@ -464,20 +551,62 @@ export class LeadsService {
     };
   }
 
-  async findAll(actor: AuthenticatedUser, status?: LeadStatus) {
-    return this.prisma.lead.findMany({
+  /**
+   * The leads the actor works on. With `includeShared`, also (marked
+   * `viewOnly`) the leads that list a project the actor is on the team of as
+   * an extra project of interest.
+   */
+  async findAll(actor: AuthenticatedUser, status?: LeadStatus, includeShared = false) {
+    const own = leadVisibilityWhere(actor);
+    const scope =
+      includeShared && Object.keys(own).length > 0 ? { OR: [own, extraProjectTeamWhere(actor.userId)] } : own;
+
+    const leads = await this.prisma.lead.findMany({
       where: {
         organizationId: actor.organizationId,
         ...(status ? { status } : {}),
-        ...leadVisibilityWhere(actor),
+        ...scope,
       },
       include: {
         assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
-        project: { select: { id: true, name: true } },
+        project: PROJECT_SUMMARY,
+        interestedProjects: INTERESTED_PROJECTS,
         importBatch: IMPORT_BATCH_SUMMARY,
       },
       orderBy: { createdAt: 'desc' },
     });
+    return leads.map((lead) => ({ ...flattenInterestedProjects(lead), viewOnly: !hasFullLeadAccess(actor, lead) }));
+  }
+
+  /**
+   * "Assigned by me": leads the actor handed to someone else and that are
+   * now with another person (or nobody), newest handover first — with who
+   * has them, where they stand and the latest thing that happened on them.
+   */
+  async findHandedOver(actor: AuthenticatedUser) {
+    const leads = await this.prisma.lead.findMany({
+      where: {
+        organizationId: actor.organizationId,
+        ...handedOverByWhere(actor.userId),
+        OR: [{ assignedToId: null }, { assignedToId: { not: actor.userId } }],
+      },
+      include: {
+        assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
+        project: PROJECT_SUMMARY,
+        interestedProjects: INTERESTED_PROJECTS,
+        handovers: { where: { userId: actor.userId }, select: { firstHandedAt: true, lastHandedAt: true } },
+        activityLogs: { orderBy: { createdAt: 'desc' }, take: 1, select: { type: true, description: true, createdAt: true } },
+      },
+    });
+
+    return leads
+      .map(({ handovers, activityLogs, ...lead }) => ({
+        ...flattenInterestedProjects(lead),
+        viewOnly: !hasFullLeadAccess(actor, lead),
+        handedOverAt: handovers[0]?.lastHandedAt ?? null,
+        lastActivity: activityLogs[0] ?? null,
+      }))
+      .sort((a, b) => (b.handedOverAt?.getTime() ?? 0) - (a.handedOverAt?.getTime() ?? 0));
   }
 
   /**
@@ -515,9 +644,11 @@ export class LeadsService {
       where: {
         id,
         organizationId: actor.organizationId,
-        // Same scope as the list: a Manager can't open another team's (or an
-        // unassigned) lead, and an individual contributor only their own.
-        ...leadVisibilityWhere(actor),
+        // The list's scope — a Manager can't open another team's (or an
+        // unassigned) lead, an individual contributor only their own — plus,
+        // view-only, leads they handed over and leads interested in a project
+        // they're on the team of.
+        ...leadReadableWhere(actor),
       },
       include: {
         // Who made each change, for history such as the lead's past remarks.
@@ -526,7 +657,8 @@ export class LeadsService {
           include: { performedBy: { select: { firstName: true, lastName: true } } },
         },
         assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
-        project: { select: { id: true, name: true } },
+        project: PROJECT_SUMMARY,
+        interestedProjects: INTERESTED_PROJECTS,
         importBatch: IMPORT_BATCH_SUMMARY,
         // The Click-to-WhatsApp ad the lead came from, if any.
         adSource: { select: { id: true, adId: true, headline: true, sourceUrl: true, projectId: true } },
@@ -541,7 +673,12 @@ export class LeadsService {
       throw new NotFoundException('Lead not found');
     }
 
-    return { ...lead, activityLogs: await this.withUserNames(actor.organizationId, lead.activityLogs) };
+    return {
+      ...flattenInterestedProjects(lead),
+      // Opened only to track it: no edits, stage changes or follow-ups.
+      viewOnly: !hasFullLeadAccess(actor, lead),
+      activityLogs: await this.withUserNames(actor.organizationId, lead.activityLogs),
+    };
   }
 
   /**
@@ -563,6 +700,7 @@ export class LeadsService {
       include: {
         assignedTo: { select: { firstName: true, lastName: true, managerId: true } },
         project: { select: { id: true, name: true } },
+        interestedProjects: INTERESTED_PROJECTS,
       },
     });
     if (!lead) {
@@ -616,6 +754,17 @@ export class LeadsService {
       }
     }
 
+    // The extra projects, never repeating the main one: a project made the
+    // main project drops out of the extras.
+    const mainProjectId = dto.projectId !== undefined ? dto.projectId : lead.projectId;
+    const currentOthers = lead.interestedProjects.map((i) => i.project);
+    const nextOthers =
+      dto.otherProjectIds !== undefined
+        ? await this.resolveOtherProjects(actor.organizationId, dto.otherProjectIds, mainProjectId)
+        : currentOthers.filter((p) => p.id !== mainProjectId);
+    const othersChanged =
+      nextOthers.length !== currentOthers.length || nextOthers.some((p) => !currentOthers.some((c) => c.id === p.id));
+
     const budgetMin = dto.budgetMin !== undefined ? dto.budgetMin : lead.budgetMin?.toNumber() ?? null;
     const budgetMax = dto.budgetMax !== undefined ? dto.budgetMax : lead.budgetMax?.toNumber() ?? null;
     if (budgetMin != null && budgetMax != null && budgetMin > budgetMax) {
@@ -651,6 +800,9 @@ export class LeadsService {
       referredByName: dto.referredByName,
       referredByEmail: dto.referredByEmail,
       referredByPhone: dto.referredByPhone,
+      ...(othersChanged
+        ? { interestedProjects: { deleteMany: {}, create: nextOthers.map((p) => ({ projectId: p.id })) } }
+        : {}),
     };
 
     const show = (v: unknown) => (v === null || v === undefined || v === '' ? '—' : String(v));
@@ -669,6 +821,13 @@ export class LeadsService {
     }
     track('Email', lead.email, dto.email);
     if (project !== undefined) track('Project', lead.project?.name, project?.name ?? null);
+    if (othersChanged) {
+      changes.push({
+        label: 'Also interested in',
+        from: showList(currentOthers.map((p) => p.name)),
+        to: showList(nextOthers.map((p) => p.name)),
+      });
+    }
     track('Property interest', lead.propertyInterest, dto.propertyInterest);
     track('Unit type', lead.unitType, dto.unitType);
     track('City', lead.city, dto.city);
@@ -936,6 +1095,15 @@ export class LeadsService {
       },
     });
 
+    // My To-Do: a booked visit becomes (or moves) the lead's site-visit task;
+    // a closed lead has nothing left to follow up.
+    if (scheduledVisitAt) {
+      await this.autoTasks.sync(TaskType.SITE_VISIT, updated, actor.userId, scheduledVisitAt, dto.reminderOffsetsMinutes);
+    }
+    if (!isSameStatus && (newStatus === LeadStatus.CONVERTED || newStatus === LeadStatus.LOST)) {
+      await this.autoTasks.cancelAll(lead.id);
+    }
+
     if (!isSameStatus && newStatus === LeadStatus.LOST && lead.assignedToId) {
       const organization = await this.prisma.organization.findUnique({
         where: { id: actor.organizationId },
@@ -1036,7 +1204,44 @@ export class LeadsService {
       },
     });
 
+    await this.syncFollowUpTasks(actor, lead, updated, dto);
+
     return updated;
+  }
+
+  /**
+   * Keeps My To-Do in step with a follow-up save: the next follow-up date
+   * and a booked site visit each become (or move) a task for the lead's
+   * assignee. A date that didn't change only makes a task when reminder
+   * times are given for a date still ahead — so re-saving an old lead never
+   * fills To-Do with overdue tasks.
+   */
+  private async syncFollowUpTasks(actor: AuthenticatedUser, before: Lead, after: Lead, dto: UpdateLeadFollowUpDto) {
+    const now = Date.now();
+    const ahead = (d: Date | null) => d !== null && d.getTime() > now;
+
+    const followUpMoved = dto.nextFollowUpAt !== undefined && !sameTime(before.nextFollowUpAt, after.nextFollowUpAt);
+    if (followUpMoved || (dto.followUpReminderOffsetsMinutes && ahead(after.nextFollowUpAt))) {
+      await this.autoTasks.sync(
+        TaskType.FOLLOW_UP,
+        after,
+        actor.userId,
+        after.nextFollowUpAt,
+        dto.followUpReminderOffsetsMinutes,
+      );
+    }
+
+    if (after.visitStatus === VisitStatus.DONE) {
+      if (dto.visitStatus === VisitStatus.DONE) await this.autoTasks.complete(after.id, TaskType.SITE_VISIT);
+      return;
+    }
+    const visitChanged =
+      (dto.siteVisitDate !== undefined && !sameTime(before.siteVisitDate, after.siteVisitDate)) ||
+      (dto.visitStatus !== undefined && dto.visitStatus !== before.visitStatus);
+    if (!visitChanged && !(dto.siteVisitReminderOffsetsMinutes && ahead(after.siteVisitDate))) return;
+
+    const booked = after.visitStatus !== VisitStatus.CANCELLED ? after.siteVisitDate : null;
+    await this.autoTasks.sync(TaskType.SITE_VISIT, after, actor.userId, booked, dto.siteVisitReminderOffsetsMinutes);
   }
 
   /**
@@ -1194,6 +1399,7 @@ export class LeadsService {
       data: { assignedToId: newAssigneeId, assignedAt: new Date(), status: LeadStatus.ASSIGNED },
       include: { assignedTo: { select: { firstName: true, lastName: true } } },
     });
+    await this.autoTasks.moveToAssignee([lead.id], newAssigneeId);
     const newAssigneeName = updated.assignedTo
       ? `${updated.assignedTo.firstName} ${updated.assignedTo.lastName}`
       : 'a different team member';

@@ -12,6 +12,7 @@ import { PlotSizeMode, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
 import { uploadedFileName } from '../../../../common/utils/upload.util';
+import { toTitleCase } from '../../../../common/utils/text.util';
 import { CreateProjectDto } from '../dto/create-project.dto';
 import { UpdateProjectDto } from '../dto/update-project.dto';
 import { ProjectFieldsDto } from '../dto/project-fields.dto';
@@ -156,7 +157,8 @@ export class ProjectsService implements OnApplicationBootstrap {
         organizationId: actor.organizationId,
         name: dto.name,
         zone: dto.zone,
-        location: dto.location,
+        // Saved as capitalised words, so the leads' location filter groups one place once.
+        location: dto.location === undefined ? undefined : toTitleCase(dto.location),
         activePlatforms: dto.activePlatforms ?? [],
         isActive: dto.isActive ?? true,
         plotSizes: { create: plotSizeRows },
@@ -200,7 +202,8 @@ export class ProjectsService implements OnApplicationBootstrap {
         ...columns,
         name: dto.name,
         zone: dto.zone,
-        location: dto.location,
+        // Saved as capitalised words, so the leads' location filter groups one place once.
+        location: dto.location === undefined ? undefined : toTitleCase(dto.location),
         // The request's plot sizes replace the old ones wholesale (one nested
         // write, so it's atomic with the rest of the update).
         plotSizes: touchesPlotSizes ? { deleteMany: {}, create: plotSizeRows } : undefined,

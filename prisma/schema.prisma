@@ -525,6 +525,7 @@ model User {
   notifications      Notification[]
   callLogs           CallLog[]
   siteVisits         LeadSiteVisit[]
+  leadHandovers      LeadHandover[]
 
   verificationTokens VerificationToken[]
   passwordResetOtps  PasswordResetOtp[]
@@ -785,6 +786,8 @@ model Lead {
   notifications       Notification[]
   callLogs            CallLog[]
   siteVisits          LeadSiteVisit[]
+  handovers           LeadHandover[]
+  interestedProjects  LeadInterestedProject[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -821,6 +824,40 @@ model LeadActivityLog {
   @@index([performedById])
   @@index([leadId, type])
   @@map("lead_activity_logs")
+}
+
+/// Someone who handed this lead to another person (assigned or reassigned
+/// it). They keep view-only access to it and track it under "Assigned by me",
+/// even after it leaves their own team's list.
+model LeadHandover {
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  firstHandedAt DateTime @default(now())
+  lastHandedAt  DateTime @default(now())
+
+  @@id([leadId, userId])
+  @@index([userId, lastHandedAt])
+  @@map("lead_handovers")
+}
+
+/// Projects a lead is also interested in, beside its main `projectId`. The
+/// project's Managers and presales get view-only access to the lead.
+model LeadInterestedProject {
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  projectId String
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@id([leadId, projectId])
+  @@index([projectId])
+  @@map("lead_interested_projects")
 }
 
 // One Excel/CSV upload of leads by an Admin. The file is parsed up front,
@@ -973,6 +1010,9 @@ model Project {
   adSources          WhatsAppAdSource[]
   whatsappBroadcasts WhatsAppBroadcast[]
   siteVisits         LeadSiteVisit[]
+
+  // Leads that list this project as an extra one they're interested in.
+  interestedLeads LeadInterestedProject[]
 
   allocationStates LeadAllocationState[]
 
@@ -1552,6 +1592,12 @@ model Task {
 
   status      TaskStatus @default(PENDING)
   completedAt DateTime?
+
+  // Made by the CRM itself from the lead's next follow-up date or booked
+  // site visit (taskType FOLLOW_UP / SITE_VISIT). It follows the lead: moved
+  // when the date changes, handed on with the lead, closed when the visit is
+  // done or the lead is converted/lost. At most one open per lead and type.
+  autoFromLead Boolean @default(false)
 
   // Who created/assigned this task. Equal to `userId` for a self-created
   // personal to-do; different from `userId` when a Manager/Admin assigns the

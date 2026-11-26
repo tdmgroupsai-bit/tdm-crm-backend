@@ -2,6 +2,7 @@ import { ApiProperty } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { ArrayMaxSize, IsArray, IsDateString, IsEnum, IsInt, IsNumber, IsOptional, IsString, Matches, Max, Min } from 'class-validator';
 import { BookingStatus, LeadPurpose, LeadTemperature, VisitStatus } from '@prisma/client';
+import { ReminderOffsets } from './reminder-offsets.decorator';
 
 /**
  * Everything the assigned employee (or their Manager/Admin) tracks about
@@ -111,4 +112,10 @@ export class UpdateLeadFollowUpDto {
   @IsOptional()
   @IsString()
   remarks?: string | null;
+
+  @ReminderOffsets('next follow-up')
+  followUpReminderOffsetsMinutes?: number[];
+
+  @ReminderOffsets('site visit')
+  siteVisitReminderOffsetsMinutes?: number[];
 }

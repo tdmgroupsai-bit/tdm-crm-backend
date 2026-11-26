@@ -17,7 +17,7 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { ApiBearerAuth, ApiBody, ApiConsumes, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiBody, ApiConsumes, ApiHeader, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
 import type { Response } from 'express';
 import { LeadImportAllocationMode, LeadSource, LeadStatus, UserRole } from '@prisma/client';
@@ -390,8 +390,31 @@ export class LeadsController {
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('access-token')
   @ApiOperation({ summary: 'List leads scoped to the organization (and own assignments, for individual contributors)' })
-  findAll(@CurrentUser() actor: AuthenticatedUser, @Query('status') status?: LeadStatus) {
-    return this.leadsService.findAll(actor, status);
+  @ApiQuery({
+    name: 'include',
+    required: false,
+    enum: ['shared'],
+    description:
+      "'shared' also returns, marked viewOnly, leads that list a project you are on the team of as an extra project of interest",
+  })
+  findAll(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Query('status') status?: LeadStatus,
+    @Query('include') include?: string,
+  ) {
+    return this.leadsService.findAll(actor, status, include === 'shared');
+  }
+
+  // Declared before `GET :id` so "handed-over" isn't taken for a lead id.
+  @Get('handed-over')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary:
+      'Assigned by me: leads you handed to someone else (view-only unless still in your team), with their current owner and latest activity',
+  })
+  findHandedOver(@CurrentUser() actor: AuthenticatedUser) {
+    return this.leadsService.findHandedOver(actor);
   }
 
   @Get(':id')

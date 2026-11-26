@@ -1,4 +1,5 @@
 import { ApiProperty } from '@nestjs/swagger';
+import { OtherProjectIds } from './other-project-ids.decorator';
 import { ArrayMaxSize, IsArray, IsEmail, IsNotEmpty, IsOptional, IsString, Matches } from 'class-validator';
 
 export class CreateLeadManualDto {
@@ -37,6 +38,9 @@ export class CreateLeadManualDto {
   @IsOptional()
   @IsString()
   projectId?: string;
+
+  @OtherProjectIds()
+  otherProjectIds?: string[];
 
   @ApiProperty({
     required: false,
