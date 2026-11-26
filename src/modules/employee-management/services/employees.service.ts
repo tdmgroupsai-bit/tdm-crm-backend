@@ -167,7 +167,7 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
   /**
    * Everything about one employee in a single payload, for the Admin's user
    * detail page: profile, lead pipeline plus the assigned leads themselves,
-   * leave history, this month's target, project assignments, direct reports
+   * leave history, this month's targets, project assignments, direct reports
    * and tasks. Attendance and day-by-day activity are date-range driven, so
    * they stay on their own endpoints (GET /attendance/:id, GET
    * /activities/report). Same access rule as getProfile, which enforces it.
@@ -175,7 +175,7 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
   async getOverview(actor: AuthenticatedUser, employeeId: string) {
     const profile = await this.getProfile(actor, employeeId);
 
-    const [leads, leaveRequests, target, projectManagerLinks, projectPresalesLinks, directReports, tasks] =
+    const [leads, leaveRequests, targets, projectManagerLinks, projectPresalesLinks, directReports, tasks] =
       await Promise.all([
         this.prisma.lead.findMany({
           where: { organizationId: actor.organizationId, assignedToId: employeeId },
@@ -207,7 +207,7 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
           include: { reviewedBy: { select: { id: true, firstName: true, lastName: true } } },
           orderBy: { startDate: 'desc' },
         }),
-        this.targetsService.getProgressForEmployee(employeeId, profile.fullName, actor.organizationId),
+        this.targetsService.listForEmployee(actor.organizationId, employeeId),
         this.prisma.projectManager.findMany({
           where: { managerId: employeeId },
           include: { project: { select: { id: true, name: true, location: true, isActive: true } } },
@@ -269,7 +269,7 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
       },
       leads,
       leaveRequests,
-      target,
+      targets,
       projects: [...projects.values()],
       directReports,
       tasks,
@@ -411,16 +411,18 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
       throw new ForbiddenException('Only Managers can request a team rollup');
     }
 
-    const [attendanceToday, targetProgress, directReports] = await Promise.all([
+    const [attendanceToday, directReports] = await Promise.all([
       this.attendanceService.getTeamAttendanceForDate(actor),
-      this.targetsService.getTeamProgress(actor),
       this.prisma.user.findMany({
         where: { organizationId: actor.organizationId, managerId: actor.userId, isActive: true },
       }),
     ]);
 
     const attendanceByUser = new Map(attendanceToday.map((a) => [a.userId, a]));
-    const targetByUser = new Map(targetProgress.map((t) => [t.userId, t]));
+    const targetsByUser = await this.targetsService.listRunningToday(
+      actor.organizationId,
+      directReports.map((m) => m.id),
+    );
 
     const rollup = [];
     for (const member of directReports) {
@@ -445,7 +447,7 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
           lost: statusBreakdown[LeadStatus.LOST],
           statusBreakdown,
         },
-        target: targetByUser.get(member.id) ?? null,
+        targets: targetsByUser.get(member.id) ?? [],
       });
     }
 

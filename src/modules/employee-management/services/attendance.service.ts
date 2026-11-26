@@ -8,6 +8,8 @@ import { BUSINESS_TIMEZONE, businessDateOnly, businessStartOfMonth } from '../..
 import { CheckInDto } from '../dto/check-in.dto';
 import { CheckOutDto } from '../dto/check-out.dto';
 import { AttendanceRangeQueryDto } from '../dto/attendance-range-query.dto';
+import { normaliseWorkReportCounts, totalOfWorkReportCounts } from '../constants/work-report.constants';
+import { metricsFedByCounts } from '../constants/target.constants';
 
 const startOfDay = businessDateOnly;
 const startOfMonth = businessStartOfMonth;
@@ -83,8 +85,9 @@ export class AttendanceService {
   }
 
   /**
-   * Checking out requires the day's work report: a summary of what was done
-   * and, optionally, which leads it was done on.
+   * Checking out requires the day's work report: counters for what was done
+   * (calls, site visits, meetings...) and/or a note, plus, optionally, which
+   * leads it was done on.
    */
   async checkOut(actor: AuthenticatedUser, dto: CheckOutDto): Promise<AttendanceWithWorkedLeads> {
     const today = startOfDay();
@@ -99,7 +102,25 @@ export class AttendanceService {
       throw new ConflictException('You have already checked out for today');
     }
 
+    const counts = dto.counts ? normaliseWorkReportCounts(dto.counts) : null;
+    const summary = dto.summary?.trim() || null;
+    if (!summary && totalOfWorkReportCounts(counts) === 0) {
+      throw new BadRequestException("Add at least one count (or a note) about today's work to check out");
+    }
+
     const leadIds = dto.leadIds ?? [];
+
+    // Counts that go toward one of today's targets need the leads behind them.
+    const fedMetrics = metricsFedByCounts(counts);
+    if (leadIds.length === 0 && fedMetrics.length > 0) {
+      const runningTargets = await this.prisma.target.count({
+        where: { userId: actor.userId, metric: { in: fedMetrics }, startDate: { lte: today }, endDate: { gte: today } },
+      });
+      if (runningTargets > 0) {
+        throw new BadRequestException("Pick the leads you worked on — today's counts go toward your targets");
+      }
+    }
+
     if (leadIds.length > 0) {
       const matchingLeads = await this.prisma.lead.count({
         where: {
@@ -119,7 +140,12 @@ export class AttendanceService {
       // check-out can't record the day's report twice.
       const { count } = await tx.attendance.updateMany({
         where: { id: existing.id, checkOutAt: null },
-        data: { checkOutAt: new Date(), checkOutSummary: dto.summary },
+        data: {
+          checkOutAt: new Date(),
+          checkOutSummary: summary,
+          // Stored only when something was counted, so a text-only report stays text-only.
+          checkOutCounts: totalOfWorkReportCounts(counts) > 0 ? (counts as Prisma.InputJsonValue) : Prisma.DbNull,
+        },
       });
       if (count === 0) {
         throw new ConflictException('You have already checked out for today');
@@ -197,6 +223,7 @@ export class AttendanceService {
         checkOutAt: record?.checkOutAt ?? null,
         notes: record?.notes ?? null,
         checkOutSummary: record?.checkOutSummary ?? null,
+        checkOutCounts: record?.checkOutCounts ?? null,
         workedLeads: record?.workedLeads ?? [],
       };
     });
@@ -244,6 +271,7 @@ export class AttendanceService {
         checkOutAt: record?.checkOutAt ?? null,
         notes: record?.notes ?? null,
         checkOutSummary: record?.checkOutSummary ?? null,
+        checkOutCounts: record?.checkOutCounts ?? null,
         workedLeads: record?.workedLeads ?? [],
       };
     });

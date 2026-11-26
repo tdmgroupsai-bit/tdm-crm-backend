@@ -201,6 +201,7 @@ export class ActivitiesService {
               checkInAt: attendance.checkInAt,
               checkOutAt: attendance.checkOutAt,
               checkOutSummary: attendance.checkOutSummary,
+              checkOutCounts: attendance.checkOutCounts,
               workedLeads: attendance.workedLeads,
             }
           : null,
