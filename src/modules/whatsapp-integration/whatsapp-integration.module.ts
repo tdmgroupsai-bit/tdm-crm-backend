@@ -13,6 +13,13 @@ import { WhatsAppMediaStorageService } from './services/whatsapp-media-storage.s
 import { WhatsAppDebugService } from './services/whatsapp-debug.service';
 import { WhatsAppAdSourcesController } from './controllers/whatsapp-ad-sources.controller';
 import { WhatsAppAdSourceService } from './services/whatsapp-ad-source.service';
+import { FollowUpsController } from './controllers/follow-ups.controller';
+import { WhatsAppTemplatesController } from './controllers/whatsapp-templates.controller';
+import { WhatsAppTemplatesService } from './services/whatsapp-templates.service';
+import { FollowUpLeadsService } from './services/follow-up-leads.service';
+import { WhatsAppBroadcastService } from './services/whatsapp-broadcast.service';
+import { WhatsAppBroadcastSenderService } from './services/whatsapp-broadcast-sender.service';
+import { BrochureStorageService } from '../user-integration/org_specific_admin/services/brochure-storage.service';
 
 @Module({
   // Needs LeadAllocationService to auto-assign leads captured from inbound
@@ -25,6 +32,8 @@ import { WhatsAppAdSourceService } from './services/whatsapp-ad-source.service';
     WhatsAppInboxController,
     WhatsAppDebugController,
     WhatsAppAdSourcesController,
+    FollowUpsController,
+    WhatsAppTemplatesController,
   ],
   providers: [
     WhatsAppAdSourceService,
@@ -35,6 +44,12 @@ import { WhatsAppAdSourceService } from './services/whatsapp-ad-source.service';
     WhatsAppMediaStorageService,
     WhatsAppDebugService,
     EncryptionService,
+    FollowUpLeadsService,
+    WhatsAppBroadcastService,
+    WhatsAppBroadcastSenderService,
+    WhatsAppTemplatesService,
+    // Stateless file access — reads project brochures to attach them to follow-ups.
+    BrochureStorageService,
   ],
 })
 export class WhatsAppIntegrationModule {}

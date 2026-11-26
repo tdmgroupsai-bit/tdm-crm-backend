@@ -174,6 +174,7 @@ export function summarizeWebhookPayload(payload: MetaWebhookPayload): {
 } {
   let hasMessages = false;
   let hasStatuses = false;
+  let hasTemplateNews = false;
   let phoneNumberId: string | null = null;
 
   for (const entry of payload?.entry ?? []) {
@@ -181,11 +182,12 @@ export function summarizeWebhookPayload(payload: MetaWebhookPayload): {
       phoneNumberId ??= change.value?.metadata?.phone_number_id ?? null;
       if (change.value?.messages?.length) hasMessages = true;
       if (change.value?.statuses?.length) hasStatuses = true;
+      if (/template/.test(change.field ?? '')) hasTemplateNews = true;
     }
   }
 
   const eventType =
-    hasMessages && hasStatuses ? 'messages+statuses' : hasMessages ? 'messages' : hasStatuses ? 'statuses' : 'other';
+    hasMessages && hasStatuses ? 'messages+statuses' : hasMessages ? 'messages' : hasStatuses ? 'statuses' : hasTemplateNews ? 'template' : 'other';
 
   return {
     object: typeof payload?.object === 'string' ? payload.object : null,
@@ -232,4 +234,27 @@ export function nextMessageStatus(
   incoming: WhatsAppMessageStatus,
 ): WhatsAppMessageStatus {
   return STATUS_RANK[incoming] > STATUS_RANK[current] ? incoming : current;
+}
+
+/** Meta's error when the person has turned off marketing messages from the business. */
+export const META_USER_STOPPED_MARKETING = '131050';
+
+const OPT_OUT_WORDS = new Set(['STOP', 'UNSUBSCRIBE', 'STOP PROMOTIONS', 'STOP ALL']);
+const OPT_IN_WORDS = new Set(['START', 'SUBSCRIBE', 'RESUME PROMOTIONS']);
+
+/**
+ * An inbound message that is just an opt-out word ("STOP", Meta's "Stop
+ * promotions" button) → true; an opt-in word ("START") → false; anything
+ * else → null. Only the whole message counts, so "please don't stop
+ * calling" changes nothing.
+ */
+export function optOutKeyword(text: string | null | undefined): boolean | null {
+  const words = (text ?? '')
+    .toUpperCase()
+    .replace(/[^A-Z ]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (OPT_OUT_WORDS.has(words)) return true;
+  if (OPT_IN_WORDS.has(words)) return false;
+  return null;
 }

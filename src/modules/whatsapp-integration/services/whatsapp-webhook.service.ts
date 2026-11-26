@@ -27,6 +27,7 @@ import { LeadNotificationsService } from '../../lead-ingestion/services/lead-not
 import { MetaWhatsAppClientService } from './meta-whatsapp-client.service';
 import { MAX_WHATSAPP_MEDIA_BYTES, WhatsAppMediaStorageService } from './whatsapp-media-storage.service';
 import { describeAd, ResolvedProject, WhatsAppAdSourceService } from './whatsapp-ad-source.service';
+import { WhatsAppTemplatesService } from './whatsapp-templates.service';
 import { isValidWebhookSignature } from '../utils/whatsapp-signature.util';
 import {
   extractAdReferral,
@@ -36,7 +37,9 @@ import {
   MetaStatus,
   MetaWebhookPayload,
   MetaWebhookValue,
+  META_USER_STOPPED_MARKETING,
   nextMessageStatus,
+  optOutKeyword,
   summarizeWebhookPayload,
 } from '../utils/whatsapp-payload.util';
 
@@ -73,6 +76,7 @@ export class WhatsAppWebhookService implements OnApplicationBootstrap {
     private readonly dedupService: LeadDedupService,
     private readonly leadNotifications: LeadNotificationsService,
     private readonly adSources: WhatsAppAdSourceService,
+    private readonly templates: WhatsAppTemplatesService,
   ) {}
 
   findBySlug(slug: string): Promise<WhatsAppIntegration | null> {
@@ -212,6 +216,15 @@ export class WhatsAppWebhookService implements OnApplicationBootstrap {
 
     for (const entry of payload?.entry ?? []) {
       for (const change of entry.changes ?? []) {
+        // Meta's verdict on a template submitted from Follow-ups → Templates.
+        if (change.field === 'message_template_status_update' || change.field === 'template_category_update') {
+          try {
+            notes.push(await this.templates.applyWebhookChange(integration, change.field, (change.value ?? {}) as never));
+          } catch (err) {
+            failures.push(`Template update: ${err instanceof Error ? err.message : err}`);
+          }
+          continue;
+        }
         if (change.field !== 'messages') {
           notes.push(`Skipped "${change.field}" change (only "messages" is handled)`);
           continue;
@@ -305,6 +318,14 @@ export class WhatsAppWebhookService implements OnApplicationBootstrap {
       where: { id: integration.id },
       data: { lastInboundAt: new Date() },
     });
+
+    const optOut = optOutKeyword(content.textBody);
+    if (optOut !== null && lead.whatsappOptedOut !== optOut) {
+      await this.prisma.lead.update({
+        where: { id: lead.id },
+        data: { whatsappOptedOut: optOut, whatsappOptedOutAt: optOut ? new Date() : null },
+      });
+    }
 
     const mediaError = content.mediaId
       ? await this.storeMedia(integration, created.id, content.mediaId, content.mediaMimeType)
@@ -514,6 +535,14 @@ export class WhatsAppWebhookService implements OnApplicationBootstrap {
         errorMessage: errorDetail ?? message.errorMessage,
       },
     });
+
+    // Meta refused because this person turned off marketing messages from us.
+    if (error && String(error.code) === META_USER_STOPPED_MARKETING) {
+      await this.prisma.lead.updateMany({
+        where: { id: message.leadId, whatsappOptedOut: false },
+        data: { whatsappOptedOut: true, whatsappOptedOutAt: new Date() },
+      });
+    }
 
     if (incoming !== WhatsAppMessageStatus.FAILED) {
       await this.prisma.whatsAppIntegration.update({

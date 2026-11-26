@@ -406,6 +406,8 @@ model Organization {
   whatsappIntegration WhatsAppIntegration?
   whatsappMessages    WhatsAppMessage[]
   whatsappAdSources   WhatsAppAdSource[]
+  whatsappBroadcasts  WhatsAppBroadcast[]
+  whatsappTemplates   WhatsAppTemplate[]
 
   employeeActivities EmployeeActivity[]
   tasks              Task[]
@@ -514,6 +516,8 @@ model User {
   whatsappMessagesSent    WhatsAppMessage[]    @relation("WhatsAppMessageSentBy")
   whatsappThreadReads     WhatsAppThreadRead[]
   whatsappAdSourcesMapped WhatsAppAdSource[]   @relation("WhatsAppAdSourceMappedBy")
+  whatsappBroadcasts      WhatsAppBroadcast[]  @relation("WhatsAppBroadcastCreatedBy")
+  whatsappTemplates       WhatsAppTemplate[]   @relation("WhatsAppTemplateSubmittedBy")
 
   employeeActivities EmployeeActivity[]
   tasksOwned         Task[]             @relation("TaskOwner")
@@ -766,15 +770,21 @@ model Lead {
   lostNurtureReason  String?
   remarks            String?
 
-  activityLogs       LeadActivityLog[]
-  whatsappMessages   WhatsAppMessage[]
-  whatsappReads      WhatsAppThreadRead[]
-  employeeActivities EmployeeActivity[]
-  tasks              Task[]
-  attendanceReports  AttendanceLead[]
-  notifications      Notification[]
-  callLogs           CallLog[]
-  siteVisits         LeadSiteVisit[]
+  // Set when the lead replies STOP (or taps Meta's "Stop promotions"
+  // button): WhatsApp follow-up broadcasts skip them. START clears it.
+  whatsappOptedOut   Boolean   @default(false)
+  whatsappOptedOutAt DateTime?
+
+  activityLogs        LeadActivityLog[]
+  whatsappMessages    WhatsAppMessage[]
+  whatsappReads       WhatsAppThreadRead[]
+  broadcastRecipients WhatsAppBroadcastRecipient[]
+  employeeActivities  EmployeeActivity[]
+  tasks               Task[]
+  attendanceReports   AttendanceLead[]
+  notifications       Notification[]
+  callLogs            CallLog[]
+  siteVisits          LeadSiteVisit[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -957,11 +967,12 @@ model Project {
 
   isActive Boolean @default(true)
 
-  managers   ProjectManager[]
-  presales   ProjectPresales[]
-  leads      Lead[]
-  adSources  WhatsAppAdSource[]
-  siteVisits LeadSiteVisit[]
+  managers           ProjectManager[]
+  presales           ProjectPresales[]
+  leads              Lead[]
+  adSources          WhatsAppAdSource[]
+  whatsappBroadcasts WhatsAppBroadcast[]
+  siteVisits         LeadSiteVisit[]
 
   allocationStates LeadAllocationState[]
 
@@ -1261,6 +1272,8 @@ model WhatsAppMessage {
   waTimestamp DateTime?
   createdAt   DateTime  @default(now())
 
+  broadcastRecipient WhatsAppBroadcastRecipient?
+
   @@index([organizationId, leadId])
   @@index([leadId, createdAt])
   @@index([integrationId])
@@ -1351,6 +1364,144 @@ model WhatsAppThreadRead {
   @@id([userId, leadId])
   @@index([leadId])
   @@map("whatsapp_thread_reads")
+}
+
+enum WhatsAppBroadcastStatus {
+  QUEUED
+  SENDING
+  COMPLETED
+  CANCELLED
+  FAILED
+}
+
+enum WhatsAppBroadcastRecipientStatus {
+  PENDING
+  SENDING
+  SENT
+  FAILED
+  SKIPPED
+}
+
+// One WhatsApp follow-up sent from the Follow-ups page to many leads at
+// once: an approved template, how its {{variables}} are filled, and whether
+// the project brochure goes in the template's document/image header.
+// Delivered/read come from each recipient's WhatsAppMessage, which Meta's
+// status webhooks keep up to date.
+model WhatsAppBroadcast {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  createdById String
+  createdBy   User   @relation("WhatsAppBroadcastCreatedBy", fields: [createdById], references: [id])
+
+  templateName     String
+  templateLanguage String
+  templateCategory String?
+  // The template's body text with {{variables}} as approved — for history.
+  templateBody     String
+  // The whole template as it was when the follow-up was created (see
+  // TemplateDescriptor) — what the background sender fills in and sends.
+  template         Json
+  // { "body:1": { "source": "LEAD_FIRST_NAME", "text": "Sir" }, ... }
+  parameters       Json
+
+  attachBrochure     Boolean  @default(false)
+  // Null = each lead's own project (its name and brochure); set = this one
+  // project for every lead.
+  projectId          String?
+  project            Project? @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  // After a successful send the lead's next follow-up is set this many days
+  // ahead; null leaves it as it is.
+  nextFollowUpInDays Int?
+
+  status      WhatsAppBroadcastStatus @default(QUEUED)
+  lastError   String?
+  startedAt   DateTime?
+  completedAt DateTime?
+  createdAt   DateTime                @default(now())
+
+  recipients WhatsAppBroadcastRecipient[]
+
+  @@index([organizationId, createdAt])
+  @@index([status])
+  @@map("whatsapp_broadcasts")
+}
+
+model WhatsAppBroadcastRecipient {
+  id          String            @id @default(uuid())
+  broadcastId String
+  broadcast   WhatsAppBroadcast @relation(fields: [broadcastId], references: [id], onDelete: Cascade)
+  leadId      String
+  lead        Lead              @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  // Digits only, with country code — null when the lead has no usable number.
+  toPhone      String?
+  status       WhatsAppBroadcastRecipientStatus @default(PENDING)
+  // Why the lead was left out (SKIPPED): opted out, no number, no brochure…
+  skipReason   String?
+  errorMessage String?
+
+  // The chat message this send created — its status carries delivered/read.
+  messageId String?          @unique
+  message   WhatsAppMessage? @relation(fields: [messageId], references: [id], onDelete: SetNull)
+
+  sentAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@unique([broadcastId, leadId])
+  @@index([broadcastId, status])
+  @@index([leadId, sentAt])
+  @@map("whatsapp_broadcast_recipients")
+}
+
+// A WhatsApp message template written in the CRM and submitted to Meta for
+// approval (Follow-ups → Templates). Meta decides; its verdict arrives on the
+// webhook (message_template_status_update) and is also re-checked on a timer.
+// Templates made directly in WhatsApp Manager have no row here — the list
+// shows them straight from Meta.
+model WhatsAppTemplate {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  // Meta's template id — set once submitted.
+  metaTemplateId String? @unique
+
+  name         String
+  language     String
+  // What was asked for (MARKETING | UTILITY); Meta may file it differently.
+  category     String
+  metaCategory String?
+
+  // Meta's word for it: PENDING, APPROVED, REJECTED, PAUSED, DISABLED,
+  // IN_APPEAL, … (kept as text — Meta adds new ones).
+  status          String    @default("PENDING")
+  rejectionReason String?
+  statusUpdatedAt DateTime?
+  approvedAt      DateTime?
+
+  // NONE | TEXT | DOCUMENT | IMAGE
+  headerType      String  @default("NONE")
+  headerText      String?
+  body            String
+  footer          String?
+  // [{ type: QUICK_REPLY | URL | PHONE_NUMBER, text, url?, phoneNumber? }]
+  buttons         Json    @default("[]")
+  // { first_name: { source: "LEAD_FIRST_NAME", text: "Sir/Madam", sample: "Rahul" }, … }
+  // — how each {{variable}} is filled when sending, plus Meta's sample value.
+  variables       Json    @default("{}")
+  // Whose brochure was sent to Meta as the sample document/picture.
+  sampleProjectId String?
+
+  submittedById String
+  submittedBy   User     @relation("WhatsAppTemplateSubmittedBy", fields: [submittedById], references: [id])
+  submittedAt   DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([organizationId, name, language])
+  @@index([status])
+  @@map("whatsapp_templates")
 }
 
 // One "what did I do today" entry, logged by the employee themselves after

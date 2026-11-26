@@ -93,9 +93,15 @@ export class FakePrisma {
       return this.leads.find((l) => l.source === key.source && l.sourceLeadId === key.sourceLeadId) ?? null;
     },
     create: async ({ data }: { data: Row }) => {
-      const row = { id: randomUUID(), ...data };
+      const row = { id: randomUUID(), whatsappOptedOut: false, ...data };
       this.leads.push(row);
       return row;
+    },
+    update: async ({ where, data }: { where: Row; data: Row }) => Object.assign(this.leads.find((l) => l.id === where.id)!, data),
+    updateMany: async ({ where, data }: { where: Row; data: Row }) => {
+      const rows = this.leads.filter((l) => matches(l, where));
+      rows.forEach((l) => Object.assign(l, data));
+      return { count: rows.length };
     },
   };
 
@@ -121,6 +127,7 @@ export class RoutingStubs {
   recordedAds: Row[] = [];
   captured: { lead: Row; channel: string; actionNeeded: string | null | undefined }[] = [];
   reEnquiries: Row[] = [];
+  templateNews: Row[] = [];
 }
 
 /** A real WhatsAppWebhookService over FakePrisma, with every other collaborator stubbed. */
@@ -160,6 +167,12 @@ export function makeWebhookService(prisma: FakePrisma, env: Record<string, strin
     },
     resolveProject: async () => routing.project,
   };
+  const templates = {
+    applyWebhookChange: async (_integration: unknown, field: string, value: Row) => {
+      routing.templateNews.push({ field, ...value });
+      return `template news ${field}`;
+    },
+  };
 
   return new WhatsAppWebhookService(
     prisma as never,
@@ -171,6 +184,7 @@ export function makeWebhookService(prisma: FakePrisma, env: Record<string, strin
     dedup as never,
     notifications as never,
     adSources as never,
+    templates as never,
   );
 }
 

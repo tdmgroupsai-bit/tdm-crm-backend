@@ -141,3 +141,42 @@ describe('status updates', () => {
     assert.match(result.notes.join(), /unknown message wamid.UNKNOWN/);
   });
 });
+
+describe('WhatsApp opt-out', () => {
+  it('opts the lead out on STOP and back in on START', async () => {
+    const { prisma, integration, service } = setup();
+
+    await service.handleEvent(integration, inboundTextPayload({ wamid: 'wamid.A', text: 'Hi, is it available?' }));
+    assert.equal(prisma.leads[0].whatsappOptedOut, false);
+
+    await service.handleEvent(integration, inboundTextPayload({ wamid: 'wamid.B', text: 'STOP' }));
+    assert.equal(prisma.leads[0].whatsappOptedOut, true);
+    assert.ok(prisma.leads[0].whatsappOptedOutAt instanceof Date);
+
+    await service.handleEvent(integration, inboundTextPayload({ wamid: 'wamid.C', text: 'start' }));
+    assert.equal(prisma.leads[0].whatsappOptedOut, false);
+    assert.equal(prisma.leads[0].whatsappOptedOutAt, null);
+  });
+
+  it('opts the lead out when Meta says they stopped marketing messages', async () => {
+    const { prisma, integration, service } = setup();
+    await service.handleEvent(integration, inboundTextPayload({ wamid: 'wamid.IN' }));
+    prisma.messages.push({
+      id: 'msg-out',
+      integrationId: 'int-1',
+      leadId: prisma.leads[0].id,
+      waMessageId: 'wamid.OUT2',
+      direction: 'OUTBOUND',
+      status: 'SENT',
+      errorCode: null,
+      errorMessage: null,
+    });
+
+    await service.handleEvent(
+      integration,
+      statusPayload('wamid.OUT2', 'failed', [{ code: 131050, title: 'User stopped marketing messages' }]),
+    );
+
+    assert.equal(prisma.leads[0].whatsappOptedOut, true);
+  });
+});

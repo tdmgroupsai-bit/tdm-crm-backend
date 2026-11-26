@@ -14,6 +14,7 @@ import { AuthenticatedUser } from '../../../common/decorators/current-user.decor
 import { leadVisibilityWhere } from '../../../common/utils/lead-scope.util';
 import { MetaApiError, MetaWhatsAppClientService } from './meta-whatsapp-client.service';
 import { uploadedFileName } from '../../../common/utils/upload.util';
+import { toWhatsAppNumber } from '../utils/whatsapp-phone.util';
 import {
   MAX_OUTBOUND_DOCUMENT_BYTES,
   MAX_OUTBOUND_IMAGE_BYTES,
@@ -300,17 +301,12 @@ export class WhatsAppMessagingService {
       orderBy: { createdAt: 'desc' },
       select: { fromPhone: true },
     });
-    // Without a WhatsApp thread, fall back to the lead's own number — but
-    // only when it carries a country code; WhatsApp needs full E.164.
-    const leadDigits = (lead.phone ?? '').replace(/\D/g, '');
-    const to = lastInbound
-      ? lastInbound.fromPhone.replace(/^\+/, '')
-      : lead.phone?.trim().startsWith('+') && leadDigits.length >= 8
-        ? leadDigits
-        : null;
+    // Without a WhatsApp thread, fall back to the lead's own number — a
+    // number saved without a country code is taken as an Indian mobile.
+    const to = lastInbound ? lastInbound.fromPhone.replace(/^\+/, '') : toWhatsAppNumber(lead.phone);
     if (!to) {
       throw new BadRequestException(
-        "This lead's phone number has no country code (e.g. +91…), so it can't be messaged on WhatsApp — edit the lead's phone first",
+        "This lead's phone number isn't a valid mobile number for WhatsApp — edit the lead's phone first (add the country code, e.g. +971…, for numbers outside India)",
       );
     }
 
