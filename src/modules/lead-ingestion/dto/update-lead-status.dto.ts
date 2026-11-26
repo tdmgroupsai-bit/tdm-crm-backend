@@ -1,6 +1,7 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { IsDateString, IsEnum, IsOptional, IsString, ValidateIf } from 'class-validator';
 import { LeadProgressStage, LeadStatus } from '@prisma/client';
+import { ReminderOffsets } from './reminder-offsets.decorator';
 
 export class UpdateLeadStatusDto {
   @ApiProperty({ enum: LeadStatus, example: LeadStatus.IN_PROGRESS })
@@ -34,4 +35,7 @@ export class UpdateLeadStatusDto {
   @IsOptional()
   @IsDateString()
   siteVisitAt?: string;
+
+  @ReminderOffsets('site visit')
+  reminderOffsetsMinutes?: number[];
 }

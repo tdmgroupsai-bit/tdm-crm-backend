@@ -11,6 +11,7 @@ import { LeadImportService } from './services/lead-import.service';
 import { LeadImportStorageService } from './services/lead-import-storage.service';
 import { LeadSiteVisitsService } from './services/lead-site-visits.service';
 import { SiteVisitPhotoStorageService } from './services/site-visit-photo-storage.service';
+import { LeadAutoTasksService } from './services/lead-auto-tasks.service';
 
 @Module({
   controllers: [LeadsController, LeadsWebhookController],
@@ -25,6 +26,7 @@ import { SiteVisitPhotoStorageService } from './services/site-visit-photo-storag
     LeadImportStorageService,
     LeadSiteVisitsService,
     SiteVisitPhotoStorageService,
+    LeadAutoTasksService,
   ],
   exports: [LeadsService, LeadAllocationService, LeadsWebhookService, LeadDedupService, LeadNotificationsService],
 })

@@ -1,13 +1,14 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { LeadActivityType, LeadProgressStage, LeadStatus, VisitStatus } from '@prisma/client';
+import { LeadActivityType, LeadProgressStage, LeadStatus, TaskType, VisitStatus } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
-import { leadVisibilityWhere } from '../../../common/utils/lead-scope.util';
+import { leadReadableWhere } from '../../../common/utils/lead-scope.util';
 import { formatBusinessDateTime } from '../../../common/utils/business-date.util';
 import { uploadedFileName } from '../../../common/utils/upload.util';
 import { CreateSiteVisitDto } from '../dto/create-site-visit.dto';
 import { canChangeLeadStatus } from './leads.service';
 import { SiteVisitPhotoStorageService } from './site-visit-photo-storage.service';
+import { LeadAutoTasksService } from './lead-auto-tasks.service';
 
 /** A visit time this far ahead of now is a typo, not a visit that happened. */
 const FUTURE_TOLERANCE_MS = 60 * 60 * 1000;
@@ -39,6 +40,7 @@ export class LeadSiteVisitsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly photos: SiteVisitPhotoStorageService,
+    private readonly autoTasks: LeadAutoTasksService,
   ) {}
 
   async create(actor: AuthenticatedUser, leadId: string, dto: CreateSiteVisitDto, file: Express.Multer.File | undefined) {
@@ -113,6 +115,9 @@ export class LeadSiteVisitsService {
           },
         });
 
+        // The visit happened: its To-Do task is done.
+        await this.autoTasks.complete(lead.id, TaskType.SITE_VISIT, tx);
+
         await tx.leadActivityLog.create({
           data: {
             leadId: lead.id,
@@ -162,10 +167,10 @@ export class LeadSiteVisitsService {
     return { ...file, fileName: visit.photoFileName, mimeType: visit.photoMimeType };
   }
 
-  /** Same scope as opening the lead itself. */
+  /** Same scope as opening the lead itself (view-only access included). */
   private async assertCanView(actor: AuthenticatedUser, leadId: string): Promise<void> {
     const lead = await this.prisma.lead.findFirst({
-      where: { id: leadId, organizationId: actor.organizationId, ...leadVisibilityWhere(actor) },
+      where: { id: leadId, organizationId: actor.organizationId, ...leadReadableWhere(actor) },
       select: { id: true },
     });
     if (!lead) {

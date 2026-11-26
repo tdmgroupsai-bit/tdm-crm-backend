@@ -1,4 +1,5 @@
 import { ApiProperty } from '@nestjs/swagger';
+import { OtherProjectIds } from './other-project-ids.decorator';
 import {
   ArrayMaxSize,
   IsArray,
@@ -49,6 +50,9 @@ export class UpdateLeadDetailsDto {
   @IsOptional()
   @IsString()
   projectId?: string | null;
+
+  @OtherProjectIds()
+  otherProjectIds?: string[];
 
   @ApiProperty({ required: false, nullable: true, example: '3BHK Apartment in Bandra' })
   @IsOptional()

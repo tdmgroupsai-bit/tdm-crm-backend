@@ -23,3 +23,50 @@ export function leadVisibilityWhere(actor: AuthenticatedUser): Prisma.LeadWhereI
   if (INDIVIDUAL_CONTRIBUTOR_ROLES.includes(actor.role)) return { assignedToId: actor.userId };
   return {};
 }
+
+/**
+ * Whether the actor can work on this lead (not just view it) — the same rule
+ * as `leadVisibilityWhere`, checked on a lead already loaded.
+ */
+export function hasFullLeadAccess(
+  actor: AuthenticatedUser,
+  lead: { assignedToId: string | null; assignedTo?: { managerId: string | null } | null },
+): boolean {
+  if (actor.role === UserRole.MANAGER) {
+    return lead.assignedToId === actor.userId || lead.assignedTo?.managerId === actor.userId;
+  }
+  if (INDIVIDUAL_CONTRIBUTOR_ROLES.includes(actor.role)) return lead.assignedToId === actor.userId;
+  return true;
+}
+
+/** Leads the user handed to someone else (assigned or reassigned them). */
+export function handedOverByWhere(userId: string): Prisma.LeadWhereInput {
+  return { handovers: { some: { userId } } };
+}
+
+/**
+ * Leads that list, as an extra project of interest, a project the user is on
+ * the team of (one of its Managers or presales). Not the lead's main project.
+ */
+export function extraProjectTeamWhere(userId: string): Prisma.LeadWhereInput {
+  return {
+    interestedProjects: {
+      some: {
+        project: {
+          OR: [{ managers: { some: { managerId: userId } } }, { presales: { some: { presalesId: userId } } }],
+        },
+      },
+    },
+  };
+}
+
+/**
+ * Every lead the actor may open: the ones they work on (`leadVisibilityWhere`)
+ * plus, view-only, the ones they handed over and the ones interested in a
+ * project they're on the team of as an extra project.
+ */
+export function leadReadableWhere(actor: AuthenticatedUser): Prisma.LeadWhereInput {
+  const own = leadVisibilityWhere(actor);
+  if (Object.keys(own).length === 0) return {};
+  return { OR: [own, handedOverByWhere(actor.userId), extraProjectTeamWhere(actor.userId)] };
+}

@@ -8,11 +8,7 @@ import { TaskEmailService } from '../../notifications/services/task-email.servic
 import { CreateTaskDto } from '../dto/create-task.dto';
 import { UpdateTaskDto } from '../dto/update-task.dto';
 import { TaskQueryDto, TaskSourceFilter } from '../dto/task-query.dto';
-
-/** No reminders configured explicitly: default to 1 day + 6 hours before due. */
-const DEFAULT_REMINDER_OFFSETS_MINUTES = [1440, 360];
-/** Offset of the reminder every task with a due time gets, at the due time itself. */
-const DUE_TIME_OFFSET = 0;
+import { offsetsFromRows, reminderRows } from '../utils/task-reminders.util';
 
 const TASK_INCLUDE = {
   lead: { select: { id: true, fullName: true, phone: true } },
@@ -254,25 +250,9 @@ export class TasksService {
     );
   }
 
-  /**
-   * One reminder per offset before `dueAt`, plus one at the due time itself
-   * — so a task due sooner than its earliest offset still gets reminded.
-   * Offsets left out mean the defaults; an empty list means just the
-   * due-time reminder. Times already past are skipped.
-   */
+  /** Reminders before `dueAt` (see `reminderRows`); offsets left out mean the defaults. */
   private async scheduleReminders(taskId: string, dueAt: Date, offsetsMinutes?: number[]): Promise<void> {
-    const chosen = offsetsMinutes ?? DEFAULT_REMINDER_OFFSETS_MINUTES;
-    const offsets = [...new Set([...chosen, DUE_TIME_OFFSET])];
-    const now = new Date();
-
-    const reminders = offsets
-      .map((offsetMinutes) => ({
-        taskId,
-        offsetMinutes,
-        remindAt: new Date(dueAt.getTime() - offsetMinutes * 60_000),
-      }))
-      .filter((r) => r.remindAt.getTime() > now.getTime());
-
+    const reminders = reminderRows(taskId, dueAt, offsetsMinutes);
     if (reminders.length > 0) {
       await this.prisma.taskReminder.createMany({ data: reminders });
     }
@@ -281,8 +261,7 @@ export class TasksService {
   /** The "before" offsets a task's reminders were set up with (fired ones included), or undefined for none recorded. */
   private async currentOffsets(taskId: string): Promise<number[] | undefined> {
     const rows = await this.prisma.taskReminder.findMany({ where: { taskId }, select: { offsetMinutes: true } });
-    if (rows.length === 0) return undefined;
-    return [...new Set(rows.map((r) => r.offsetMinutes))].filter((m) => m !== DUE_TIME_OFFSET);
+    return offsetsFromRows(rows);
   }
 
   private async assertLeadInOrg(actor: AuthenticatedUser, leadId: string): Promise<void> {

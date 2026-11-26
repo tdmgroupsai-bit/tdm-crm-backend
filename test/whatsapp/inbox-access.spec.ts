@@ -40,6 +40,8 @@ const LEADS: Row[] = [
   { id: 'lead-unassigned', organizationId: 'org-1', assignedToId: null, chat: true },
   { id: 'lead-a1-no-chat', organizationId: 'org-1', assignedToId: 'agent-a1', chat: false },
   { id: 'lead-other-org', organizationId: 'org-2', assignedToId: 'someone-else', chat: true },
+  // Manager A handed this one to Manager B: A may still open it, view-only.
+  { id: 'lead-handed-a-to-b', organizationId: 'org-1', assignedToId: 'mgr-b', chat: false, handedOverBy: ['mgr-a'] },
 ];
 
 /** Evaluates the lead filters these services build (see lead-scope.util) against a row. */
@@ -48,6 +50,8 @@ function leadMatches(lead: Row, where: Row): boolean {
     if (key === 'OR') return (value as Row[]).some((w) => leadMatches(lead, w));
     if (key === 'whatsappMessages') return lead.chat;
     if (key === 'assignedTo') return !!lead.assignedTo && lead.assignedTo.managerId === value.managerId;
+    if (key === 'handovers') return (lead.handedOverBy ?? []).includes(value.some.userId);
+    if (key === 'interestedProjects') return false;
     return lead[key] === value;
   });
 }
@@ -62,6 +66,7 @@ function setup() {
     assignedTo: USERS.find((u) => u.id === l.assignedToId) ?? null,
     whatsappMessages: l.chat ? [{ id: `msg-${l.id}`, createdAt: new Date() }] : [],
     activityLogs: [],
+    interestedProjects: [],
   }));
 
   const prisma = {
@@ -76,7 +81,7 @@ function setup() {
 
   return {
     messaging: new WhatsAppMessagingService(prisma as never, {} as never, {} as never, {} as never),
-    leads: new LeadsService(prisma as never, {} as never, {} as never, {} as never, {} as never),
+    leads: new LeadsService(prisma as never, {} as never, {} as never, {} as never, {} as never, {} as never),
   };
 }
 
@@ -140,5 +145,20 @@ describe('opening a lead by id', () => {
     assert.equal((await leads.findOne(AGENT_A1, 'lead-a1')).id, 'lead-a1');
     assert.equal((await leads.findOne(MANAGER_A, 'lead-a2')).id, 'lead-a2');
     assert.equal((await leads.findOne(ADMIN, 'lead-unassigned')).id, 'lead-unassigned');
+  });
+
+  it('lets whoever handed a lead over keep opening it, view-only', async () => {
+    const { leads } = setup();
+    const byHandingManager = await leads.findOne(MANAGER_A, 'lead-handed-a-to-b');
+    assert.equal(byHandingManager.viewOnly, true);
+    assert.equal((await leads.findOne(MANAGER_B, 'lead-handed-a-to-b')).viewOnly, false);
+    assert.equal((await leads.findOne(AGENT_A1, 'lead-a1')).viewOnly, false);
+    await assert.rejects(leads.findOne(AGENT_A1, 'lead-handed-a-to-b'), NotFoundException);
+  });
+
+  it('keeps handed-over leads out of the main list', async () => {
+    const { leads } = setup();
+    const ids = (await leads.findAll(MANAGER_A)).map((l) => l.id);
+    assert.ok(!ids.includes('lead-handed-a-to-b'));
   });
 });

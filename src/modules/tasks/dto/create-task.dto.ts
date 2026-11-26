@@ -46,9 +46,9 @@ export class CreateTaskDto {
   @ApiProperty({
     required: false,
     type: [Number],
-    example: [1440, 360],
+    example: [1440, 360, 180],
     description:
-      'Minutes before dueAt to send a reminder. Defaults to [1440, 360] (1 day + 6 hours before) when dueAt is set and this is omitted. Pass [] for no reminders.',
+      'Minutes before dueAt to send a reminder. Defaults to [1440, 360, 180] (1 day, 6 hours and 3 hours before) when dueAt is set and this is omitted. Pass [] for no reminders.',
   })
   @IsOptional()
   @IsArray()
