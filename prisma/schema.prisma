@@ -216,6 +216,12 @@ enum NotificationType {
   LEAD_UPDATED
   // A lead was deleted — sent to the org's Admins (and its assignee) with a snapshot of what was removed.
   LEAD_DELETED
+  // Half of a target's period has gone and less than half of it is done.
+  TARGET_BEHIND
+  // A target's period ended without it being reached.
+  TARGET_MISSED
+  // An Admin or Manager sent the employee a warning about a target.
+  TARGET_WARNING
 }
 
 enum UserAuditAction {
@@ -326,6 +332,20 @@ enum LeaveStatus {
 enum TargetMetric {
   CALLS
   CONVERSIONS
+  SITE_VISITS
+  MEETINGS
+  NEW_LEADS
+  BOOKINGS
+  // Rupees, entered by the employee with "Add progress".
+  SALES_AMOUNT
+}
+
+// How long a target runs. WEEK is Monday to Sunday; CUSTOM is any from–to range.
+enum TargetPeriodType {
+  DAY
+  WEEK
+  MONTH
+  CUSTOM
 }
 
 enum WhatsAppIntegrationStatus {
@@ -788,6 +808,7 @@ model Lead {
   siteVisits          LeadSiteVisit[]
   handovers           LeadHandover[]
   interestedProjects  LeadInterestedProject[]
+  targetProgress      TargetProgressEntryLead[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1153,6 +1174,9 @@ model Attendance {
   // End-of-day work report, mandatory at check-out: a free-text summary of
   // what was done that day, plus the leads it was done on (workedLeads).
   checkOutSummary String?
+  // The same report as counters (calls made, site visits done...) - see
+  // work-report.constants.ts for the keys. Null on days reported as text only.
+  checkOutCounts  Json?
   workedLeads     AttendanceLead[]
 
   leaveRequestId String?
@@ -1192,8 +1216,10 @@ model Target {
   userId String
   user   User   @relation("TargetEmployee", fields: [userId], references: [id])
 
-  periodYear  Int
-  periodMonth Int
+  // The days the target covers, both inclusive (business-timezone calendar days).
+  periodType TargetPeriodType @default(MONTH)
+  startDate  DateTime         @db.Date
+  endDate    DateTime         @db.Date
 
   metric      TargetMetric
   targetValue Int
@@ -1201,12 +1227,58 @@ model Target {
   setById String
   setBy   User   @relation("TargetSetBy", fields: [setById], references: [id])
 
+  // When the half-way "falling behind" check and the end-of-period "missed"
+  // check ran, so each alert goes out at most once.
+  behindCheckedAt DateTime?
+  missedCheckedAt DateTime?
+  // When an Admin or Manager last sent the employee a warning about it.
+  lastWarnedAt    DateTime?
+
+  progressEntries TargetProgressEntry[]
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  @@unique([userId, periodYear, periodMonth])
-  @@index([organizationId, periodYear, periodMonth])
+  @@unique([userId, metric, startDate, endDate])
+  @@index([organizationId, startDate, endDate])
+  @@index([userId, startDate, endDate])
+  @@index([endDate, missedCheckedAt])
   @@map("targets")
+}
+
+// What an employee adds to a target with "Add progress": the leads they worked
+// on, a note and — for Calls and Sales amount targets — how many / how much.
+model TargetProgressEntry {
+  id             String @id @default(uuid())
+  organizationId String
+
+  targetId String
+  target   Target @relation(fields: [targetId], references: [id], onDelete: Cascade)
+
+  // The business day the work was done on.
+  date   DateTime @db.Date
+  // Calls made, or rupees sold. Null for targets the CRM counts itself.
+  amount Int?
+  note   String?
+
+  leads TargetProgressEntryLead[]
+
+  createdAt DateTime @default(now())
+
+  @@index([targetId, date])
+  @@map("target_progress_entries")
+}
+
+model TargetProgressEntryLead {
+  entryId String
+  entry   TargetProgressEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  @@id([entryId, leadId])
+  @@index([leadId])
+  @@map("target_progress_entry_leads")
 }
 
 // One connected WhatsApp Business Account (WABA) + phone number per

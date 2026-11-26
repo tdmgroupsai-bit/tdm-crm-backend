@@ -245,6 +245,12 @@ export class PushService implements OnModuleInit {
 function urlFor(n: ClaimedNotification): string {
   if (n.leadId) return `/leads/${n.leadId}`;
   if (n.taskId) return '/todo';
+  const targetTypes: NotificationType[] = [
+    NotificationType.TARGET_BEHIND,
+    NotificationType.TARGET_MISSED,
+    NotificationType.TARGET_WARNING,
+  ];
+  if (targetTypes.includes(n.type)) return '/targets';
   const leadTypes: NotificationType[] = [
     NotificationType.LEAD_CAPTURED,
     NotificationType.LEAD_ASSIGNED,

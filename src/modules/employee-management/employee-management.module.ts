@@ -8,11 +8,12 @@ import { EmployeesService } from './services/employees.service';
 import { AttendanceService } from './services/attendance.service';
 import { LeaveService } from './services/leave.service';
 import { TargetsService } from './services/targets.service';
+import { TargetAlertsService } from './services/target-alerts.service';
 import { ActivitiesService } from './services/activities.service';
 
 @Module({
   controllers: [EmployeesController, AttendanceController, LeaveController, TargetsController, ActivitiesController],
-  providers: [EmployeesService, AttendanceService, LeaveService, TargetsService, ActivitiesService],
+  providers: [EmployeesService, AttendanceService, LeaveService, TargetsService, TargetAlertsService, ActivitiesService],
   exports: [EmployeesService, AttendanceService, LeaveService, TargetsService, ActivitiesService],
 })
 export class EmployeeManagementModule {}
