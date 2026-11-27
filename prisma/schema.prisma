@@ -124,6 +124,8 @@ enum LeadActivityType {
 enum LeadProgressStage {
   CONTACTED
   FOLLOW_UP_SENT
+  // Project details (brochure, prices…) sent to the client on WhatsApp.
+  WHATSAPP_DETAILS_SENT
   NEGOTIATION
   SITE_VISIT_SCHEDULED
   SITE_VISIT_DONE

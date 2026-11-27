@@ -28,6 +28,6 @@ import { LeadAutoTasksService } from './services/lead-auto-tasks.service';
     SiteVisitPhotoStorageService,
     LeadAutoTasksService,
   ],
-  exports: [LeadsService, LeadAllocationService, LeadsWebhookService, LeadDedupService, LeadNotificationsService],
+  exports: [LeadsService, LeadAllocationService, LeadsWebhookService, LeadDedupService, LeadNotificationsService, LeadAutoTasksService],
 })
 export class LeadIngestionModule {}

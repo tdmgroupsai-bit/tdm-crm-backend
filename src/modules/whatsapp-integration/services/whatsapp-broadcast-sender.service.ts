@@ -5,6 +5,7 @@ import {
   LeadProgressStage,
   LeadStatus,
   Prisma,
+  TaskType,
   WhatsAppBroadcast,
   WhatsAppBroadcastRecipient,
   WhatsAppBroadcastRecipientStatus,
@@ -18,6 +19,7 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { EncryptionService } from '../../../common/crypto/encryption.service';
 import { BrochureStorageService } from '../../user-integration/org_specific_admin/services/brochure-storage.service';
 import { MetaApiError, MetaWhatsAppClientService } from './meta-whatsapp-client.service';
+import { LeadAutoTasksService } from '../../lead-ingestion/services/lead-auto-tasks.service';
 import {
   CONTENT_PROJECT_SELECT,
   ContentContext,
@@ -70,6 +72,7 @@ export class WhatsAppBroadcastSenderService implements OnApplicationBootstrap {
     private readonly encryption: EncryptionService,
     private readonly metaClient: MetaWhatsAppClientService,
     private readonly brochureStorage: BrochureStorageService,
+    private readonly autoTasks: LeadAutoTasksService,
   ) {}
 
   /** Starts sending a follow-up now, unless it's already being sent. */
@@ -347,41 +350,55 @@ export class WhatsAppBroadcastSenderService implements OnApplicationBootstrap {
   }
 
   /**
-   * A sent follow-up counts as contact: last contacted = now, the next
-   * follow-up date moves ahead if the sender chose so, and a lead that
-   * hadn't got further than first contact moves to "Follow-up sent". Leads
-   * at a later stage (site visit, negotiation…) keep their stage.
+   * A sent follow-up counts as contact: last contacted = now, and the next
+   * follow-up date moves ahead if the sender chose so — with its task in the
+   * assignee's My To-Do, as when the date is set on the lead. A lead that
+   * hadn't got further moves to "WhatsApp details sent" when the project
+   * brochure went with it, else to "Follow-up sent". Leads at a later stage
+   * (site visit, negotiation…) keep their stage, and "WhatsApp details sent"
+   * never steps back to "Follow-up sent".
    */
   private async updateLeadAfterFollowUp(
     broadcast: WhatsAppBroadcast & { createdBy: { email: string } },
     lead: { id: string; status: LeadStatus; progressStage: LeadProgressStage | null },
     sentAt: Date,
   ): Promise<void> {
+    const stage = broadcast.attachBrochure ? LeadProgressStage.WHATSAPP_DETAILS_SENT : LeadProgressStage.FOLLOW_UP_SENT;
+    const earlierStages: (LeadProgressStage | null)[] = broadcast.attachBrochure
+      ? [null, LeadProgressStage.CONTACTED, LeadProgressStage.FOLLOW_UP_SENT]
+      : [null, LeadProgressStage.CONTACTED];
     const moveStage =
       lead.status === LeadStatus.ASSIGNED ||
-      (lead.status === LeadStatus.IN_PROGRESS &&
-        (lead.progressStage === null || lead.progressStage === LeadProgressStage.CONTACTED));
+      (lead.status === LeadStatus.IN_PROGRESS && earlierStages.includes(lead.progressStage));
     const nextFollowUpAt = broadcast.nextFollowUpInDays
       ? new Date(sentAt.getTime() + broadcast.nextFollowUpInDays * DAY_MS)
       : null;
 
-    await this.prisma.lead.update({
+    const updated = await this.prisma.lead.update({
       where: { id: lead.id },
       data: {
         lastContactedAt: sentAt,
         ...(nextFollowUpAt ? { nextFollowUpAt } : {}),
-        ...(moveStage
-          ? { status: LeadStatus.IN_PROGRESS, progressStage: LeadProgressStage.FOLLOW_UP_SENT, progressStageNote: null }
-          : {}),
+        ...(moveStage ? { status: LeadStatus.IN_PROGRESS, progressStage: stage, progressStageNote: null } : {}),
       },
+      select: { id: true, organizationId: true, fullName: true, phone: true, leadNumber: true, assignedToId: true },
     });
+
+    if (nextFollowUpAt) {
+      try {
+        await this.autoTasks.sync(TaskType.FOLLOW_UP, updated, broadcast.createdById, nextFollowUpAt);
+      } catch (error) {
+        // The message went out; a missing To-Do task must not mark it failed.
+        this.logger.warn(`Could not update the follow-up task of lead ${lead.id}: ${error}`);
+      }
+    }
 
     const statusChanged = moveStage && lead.status !== LeadStatus.IN_PROGRESS;
     const details = [
       statusChanged
-        ? `status changed from ${lead.status} to IN_PROGRESS (stage: FOLLOW_UP_SENT)`
+        ? `status changed from ${lead.status} to IN_PROGRESS (stage: ${stage})`
         : moveStage
-          ? 'stage set to FOLLOW_UP_SENT'
+          ? `stage set to ${stage}`
           : null,
       nextFollowUpAt ? `next follow-up in ${broadcast.nextFollowUpInDays} day(s)` : null,
     ].filter(Boolean);
@@ -398,7 +415,7 @@ export class WhatsAppBroadcastSenderService implements OnApplicationBootstrap {
           broadcastId: broadcast.id,
           template: broadcast.templateName,
           ...(moveStage
-            ? { previousStatus: lead.status, newStatus: LeadStatus.IN_PROGRESS, progressStage: LeadProgressStage.FOLLOW_UP_SENT }
+            ? { previousStatus: lead.status, newStatus: LeadStatus.IN_PROGRESS, progressStage: stage }
             : {}),
           ...(nextFollowUpAt ? { nextFollowUpAt: nextFollowUpAt.toISOString() } : {}),
         },
