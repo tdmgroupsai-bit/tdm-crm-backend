@@ -29,7 +29,7 @@ export class CreateOrganizationDto {
   @IsString()
   contactPhone?: string;
 
-  @ApiProperty({ required: false, example: 'MG Road, Indore, MP' })
+  @ApiProperty({ required: false, example: 'MG Road, Mumbai, MH' })
   @IsOptional()
   @IsString()
   address?: string;

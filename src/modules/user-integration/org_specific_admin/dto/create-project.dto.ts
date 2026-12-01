@@ -16,7 +16,7 @@ export class CreateProjectDto extends ProjectFieldsDto {
   @IsNotEmpty()
   zone!: string;
 
-  @ApiProperty({ required: true, example: 'Bicholi Mardana, Indore', description: 'Micro-location of the project' })
+  @ApiProperty({ required: true, example: 'Andheri West, Mumbai', description: 'Micro-location of the project' })
   @Transform(trim)
   @IsString()
   @IsNotEmpty()
