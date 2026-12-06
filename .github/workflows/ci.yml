@@ -1,0 +1,35 @@
+name: CI
+
+# Builds and tests the backend. Runs on every pull request, and is called by
+# deploy.yml before each deploy, so broken code never reaches the server.
+
+on:
+  pull_request:
+  workflow_call:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # Node 22: `node --test` with glob patterns (see "test" in package.json) needs 21+.
+      # The Docker image itself runs on Node 20; nothing here depends on the difference.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      # postinstall runs `prisma generate`, which the typecheck and tests need.
+      - run: npm ci
+
+      - run: npx prisma validate
+        env:
+          # Only needed so the schema can be loaded; nothing connects to it.
+          DATABASE_URL: postgresql://ci:ci@localhost:5432/ci?schema=public
+
+      - run: npx tsc --noEmit -p tsconfig.json
+
+      - run: npm test
+
+      - run: npm run build
