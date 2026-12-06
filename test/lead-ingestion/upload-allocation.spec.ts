@@ -326,6 +326,14 @@ describe('a custom split', () => {
     await assert.rejects(resolve(MANAGER, [{ userId: 'b1', count: 1 }]), ForbiddenException);
   });
 
+  it('lets the uploader keep leads themselves, an Admin included', async () => {
+    const { quotas } = await resolve(ADMIN, [{ userId: 'admin', count: 4 }]);
+    assert.deepEqual(
+      quotas.map((q: UploadQuota) => [q.userId, q.count]),
+      [['admin', 4]],
+    );
+  });
+
   it('rejects a split that does not add up', async () => {
     const rejected = (allocations: unknown, message: RegExp, extra?: Row) =>
       assert.rejects(resolve(ADMIN, allocations, extra), (error: unknown) => error instanceof BadRequestException && message.test(error.message));
@@ -338,7 +346,10 @@ describe('a custom split', () => {
     await rejected([{ count: 5 }], /whole number of leads/);
     await rejected([{ userId: 'a1', count: 1 }, { userId: 'a1', count: 2 }], /only be listed once/);
     await rejected([{ userId: 'a1', count: 1 }], /not managerIds/, { managerIds: ['m-a'] });
-    for (const id of ['admin', 'm-gone', 'm-other-org', 'nobody']) {
+    // The uploader (here the Admin, 'admin') may always keep leads themselves — see
+    // resolveQuotas — so they are not in this list; anyone else who isn't an active
+    // Manager or team member of the org is refused.
+    for (const id of ['m-gone', 'm-other-org', 'nobody']) {
       await rejected([{ userId: id, count: 1 }], /aren’t active managers or team members/);
     }
     await assert.rejects(
