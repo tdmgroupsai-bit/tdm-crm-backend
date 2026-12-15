@@ -1,12 +1,13 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
-import { Attendance, AttendanceMarkedBy, AttendanceStatus, LeaveStatus, Prisma, UserRole } from '@prisma/client';
+import { Attendance, AttendanceLocationSource, AttendanceMarkedBy, AttendanceStatus, LeaveStatus, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { leadVisibilityWhere } from '../../../common/utils/lead-scope.util';
 import { BUSINESS_TIMEZONE, businessDateOnly, businessStartOfMonth } from '../../../common/utils/business-date.util';
 import { CheckInDto } from '../dto/check-in.dto';
 import { CheckOutDto } from '../dto/check-out.dto';
+import { LocationPingDto } from '../dto/location-ping.dto';
 import { AttendanceRangeQueryDto } from '../dto/attendance-range-query.dto';
 import { normaliseWorkReportCounts, totalOfWorkReportCounts } from '../constants/work-report.constants';
 import { metricsFedByCounts } from '../constants/target.constants';
@@ -53,35 +54,130 @@ export class AttendanceService {
       throw new ConflictException('You have already checked in for today');
     }
 
-    // A record can already exist without a real check-in — e.g. a
-    // Manager/System placeholder (ON_LEAVE reviewal, or an absentee-cron
-    // artifact) — in which case the employee should still be able to check
-    // in over it rather than being blocked by ConflictException.
-    if (existing) {
-      return this.prisma.attendance.update({
-        where: { id: existing.id },
-        data: {
-          status: dto.dayType,
-          markedBy: AttendanceMarkedBy.EMPLOYEE,
-          checkInAt: new Date(),
-          checkOutAt: null,
-          leaveRequestId: null,
-          notes: dto.notes,
-        },
-      });
+    const now = new Date();
+    const hasLocation = typeof dto.lat === 'number' && typeof dto.lng === 'number';
+    const locationData = hasLocation
+      ? { checkInLat: dto.lat, checkInLng: dto.lng, checkInAccuracy: dto.accuracy ?? null }
+      : {};
+
+    return this.prisma.$transaction(async (tx) => {
+      // A record can already exist without a real check-in — e.g. a
+      // Manager/System placeholder (ON_LEAVE reviewal, or an absentee-cron
+      // artifact) — in which case the employee should still be able to check
+      // in over it rather than being blocked by ConflictException.
+      const attendance = existing
+        ? await tx.attendance.update({
+            where: { id: existing.id },
+            data: {
+              status: dto.dayType,
+              markedBy: AttendanceMarkedBy.EMPLOYEE,
+              checkInAt: now,
+              checkOutAt: null,
+              leaveRequestId: null,
+              notes: dto.notes,
+              ...locationData,
+            },
+          })
+        : await tx.attendance.create({
+            data: {
+              organizationId: actor.organizationId,
+              userId: actor.userId,
+              date: today,
+              status: dto.dayType,
+              markedBy: AttendanceMarkedBy.EMPLOYEE,
+              checkInAt: now,
+              notes: dto.notes,
+              ...locationData,
+            },
+          });
+
+      if (hasLocation) {
+        await tx.attendanceLocationPing.create({
+          data: {
+            organizationId: actor.organizationId,
+            attendanceId: attendance.id,
+            userId: actor.userId,
+            source: AttendanceLocationSource.CHECK_IN,
+            lat: dto.lat as number,
+            lng: dto.lng as number,
+            accuracy: dto.accuracy ?? null,
+            capturedAt: now,
+          },
+        });
+      }
+
+      return attendance;
+    });
+  }
+
+  /**
+   * Records a periodic location ping for the employee's open work day — sent
+   * by the browser roughly every 20 minutes while the CRM is open. Refused
+   * unless the employee is checked in and has not checked out yet.
+   */
+  async recordLocation(actor: AuthenticatedUser, dto: LocationPingDto): Promise<{ ok: true; capturedAt: Date }> {
+    const today = startOfDay();
+    const attendance = await this.prisma.attendance.findUnique({
+      where: { userId_date: { userId: actor.userId, date: today } },
+      select: { id: true, checkInAt: true, checkOutAt: true },
+    });
+    if (!attendance?.checkInAt) {
+      throw new BadRequestException('Check in first to share your location');
+    }
+    if (attendance.checkOutAt) {
+      throw new BadRequestException('You have already checked out for today');
     }
 
-    return this.prisma.attendance.create({
+    const now = new Date();
+    await this.prisma.attendanceLocationPing.create({
       data: {
         organizationId: actor.organizationId,
+        attendanceId: attendance.id,
         userId: actor.userId,
-        date: today,
-        status: dto.dayType,
-        markedBy: AttendanceMarkedBy.EMPLOYEE,
-        checkInAt: new Date(),
-        notes: dto.notes,
+        source: AttendanceLocationSource.PING,
+        lat: dto.lat,
+        lng: dto.lng,
+        accuracy: dto.accuracy ?? null,
+        capturedAt: now,
       },
     });
+    return { ok: true, capturedAt: now };
+  }
+
+  /**
+   * The check-in point and the full ping trail for one employee on one day —
+   * for the employee themselves, their Manager, or an Admin/Super Admin.
+   */
+  async getEmployeeLocations(actor: AuthenticatedUser, employeeId: string, dateStr?: string) {
+    const employee = await this.prisma.user.findUnique({ where: { id: employeeId } });
+    if (!employee || employee.organizationId !== actor.organizationId) {
+      throw new NotFoundException('Employee not found');
+    }
+    const isSelf = employee.id === actor.userId;
+    const isPrivilegedViewer = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
+    const isManagerOfEmployee = actor.role === UserRole.MANAGER && employee.managerId === actor.userId;
+    if (!isSelf && !isPrivilegedViewer && !isManagerOfEmployee) {
+      throw new ForbiddenException('You do not have permission to view this employee location');
+    }
+
+    const date = startOfDay(dateStr ?? new Date());
+    const attendance = await this.prisma.attendance.findUnique({
+      where: { userId_date: { userId: employeeId, date } },
+      select: { id: true, checkInAt: true, checkInLat: true, checkInLng: true, checkInAccuracy: true },
+    });
+    if (!attendance) {
+      return { date, checkIn: null, pings: [], last: null };
+    }
+    const pings = await this.prisma.attendanceLocationPing.findMany({
+      where: { attendanceId: attendance.id },
+      orderBy: { capturedAt: 'asc' },
+      select: { lat: true, lng: true, accuracy: true, source: true, capturedAt: true },
+    });
+    const checkIn =
+      attendance.checkInLat != null && attendance.checkInLng != null
+        ? { lat: attendance.checkInLat, lng: attendance.checkInLng, accuracy: attendance.checkInAccuracy, at: attendance.checkInAt }
+        : null;
+    return { date, checkIn, pings, last: pings.length ? pings[pings.length - 1] : null };
   }
 
   /**
@@ -211,6 +307,7 @@ export class AttendanceService {
       include: WORKED_LEADS_INCLUDE,
     });
     const byUserId = new Map(attendances.map((a) => [a.userId, a]));
+    const lastLoc = await this.lastLocationsByAttendance(attendances.map((a) => a.id));
 
     return directReports.map((member) => {
       const record = byUserId.get(member.id);
@@ -225,6 +322,8 @@ export class AttendanceService {
         checkOutSummary: record?.checkOutSummary ?? null,
         checkOutCounts: record?.checkOutCounts ?? null,
         workedLeads: record?.workedLeads ?? [],
+        checkInLocation: this.checkInLocationOf(record),
+        lastLocation: record ? (lastLoc.get(record.id) ?? this.checkInLocationOf(record)) : null,
       };
     });
   }
@@ -258,6 +357,7 @@ export class AttendanceService {
       include: WORKED_LEADS_INCLUDE,
     });
     const byUserId = new Map(attendances.map((a) => [a.userId, a]));
+    const lastLoc = await this.lastLocationsByAttendance(attendances.map((a) => a.id));
 
     return orgMembers.map((member) => {
       const record = byUserId.get(member.id);
@@ -273,8 +373,33 @@ export class AttendanceService {
         checkOutSummary: record?.checkOutSummary ?? null,
         checkOutCounts: record?.checkOutCounts ?? null,
         workedLeads: record?.workedLeads ?? [],
+        checkInLocation: this.checkInLocationOf(record),
+        lastLocation: record ? (lastLoc.get(record.id) ?? this.checkInLocationOf(record)) : null,
       };
     });
+  }
+
+  /** Latest location ping per attendance row (for team/org day rollups). */
+  private async lastLocationsByAttendance(attendanceIds: string[]) {
+    const map = new Map<string, { lat: number; lng: number; accuracy: number | null; capturedAt: Date }>();
+    if (attendanceIds.length === 0) return map;
+    const pings = await this.prisma.attendanceLocationPing.findMany({
+      where: { attendanceId: { in: attendanceIds } },
+      orderBy: { capturedAt: 'desc' },
+      distinct: ['attendanceId'],
+      select: { attendanceId: true, lat: true, lng: true, accuracy: true, capturedAt: true },
+    });
+    for (const p of pings) {
+      map.set(p.attendanceId, { lat: p.lat, lng: p.lng, accuracy: p.accuracy, capturedAt: p.capturedAt });
+    }
+    return map;
+  }
+
+  private checkInLocationOf(
+    record: { checkInLat: number | null; checkInLng: number | null; checkInAccuracy: number | null; checkInAt: Date | null } | undefined,
+  ) {
+    if (!record || record.checkInLat == null || record.checkInLng == null) return null;
+    return { lat: record.checkInLat, lng: record.checkInLng, accuracy: record.checkInAccuracy, capturedAt: record.checkInAt };
   }
 
   private async getAttendanceForUser(userId: string, query: AttendanceRangeQueryDto): Promise<AttendanceWithWorkedLeads[]> {

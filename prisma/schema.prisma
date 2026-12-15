@@ -322,6 +322,15 @@ enum AttendanceMarkedBy {
   MANAGER
 }
 
+// Whether a stored location point is the one captured at check-in or one of
+// the periodic pings sent every ~20 minutes while the employee stays checked
+// in. Browser pings only arrive while the CRM is open (a browser PWA can't
+// report location in the background).
+enum AttendanceLocationSource {
+  CHECK_IN
+  PING
+}
+
 enum LeaveStatus {
   PENDING
   APPROVED
@@ -420,6 +429,7 @@ model Organization {
   allocationStates     LeadAllocationState[]
   auditLogs            OrganizationAuditLog[]
   attendances          Attendance[]
+  attendanceLocationPings AttendanceLocationPing[]
   leaveRequests        LeaveRequest[]
   targets              Target[]
 
@@ -528,6 +538,7 @@ model User {
   lastAssignedAllocationStates LeadAllocationState[] @relation("LastAssignedAllocation")
 
   attendances   Attendance[]   @relation("AttendanceUser")
+  attendanceLocationPings AttendanceLocationPing[]
   leaveRequests LeaveRequest[] @relation("LeaveApplicant")
   leaveReviews  LeaveRequest[] @relation("LeaveReviewer")
   targets       Target[]       @relation("TargetEmployee")
@@ -1171,6 +1182,12 @@ model Attendance {
   checkInAt  DateTime?
   checkOutAt DateTime?
 
+  // Where the employee was when they checked in (browser geolocation). Null
+  // when the browser denied location or the row was system/manager-marked.
+  checkInLat      Float?
+  checkInLng      Float?
+  checkInAccuracy Float?
+
   // End-of-day work report, mandatory at check-out: a free-text summary of
   // what was done that day, plus the leads it was done on (workedLeads).
   checkOutSummary String?
@@ -1178,6 +1195,7 @@ model Attendance {
   // work-report.constants.ts for the keys. Null on days reported as text only.
   checkOutCounts  Json?
   workedLeads     AttendanceLead[]
+  locationPings   AttendanceLocationPing[]
 
   leaveRequestId String?
   leaveRequest   LeaveRequest? @relation(fields: [leaveRequestId], references: [id])
@@ -1206,6 +1224,38 @@ model AttendanceLead {
   @@id([attendanceId, leadId])
   @@index([leadId])
   @@map("attendance_leads")
+}
+
+// A single location point for an employee's work day: the one taken at
+// check-in (source CHECK_IN), then a ping every ~20 minutes while they stay
+// checked in (source PING). Pings are sent by the browser while the CRM is
+// open — a browser PWA can't report location in the background, so they stop
+// when the app is closed. Deleted with their attendance row.
+model AttendanceLocationPing {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  attendanceId String
+  attendance   Attendance @relation(fields: [attendanceId], references: [id], onDelete: Cascade)
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id])
+
+  source AttendanceLocationSource @default(PING)
+
+  lat      Float
+  lng      Float
+  // GPS accuracy radius in metres, as the browser reported it.
+  accuracy Float?
+
+  capturedAt DateTime @default(now())
+  createdAt  DateTime @default(now())
+
+  @@index([attendanceId, capturedAt])
+  @@index([userId, capturedAt])
+  @@index([organizationId, capturedAt])
+  @@map("attendance_location_pings")
 }
 
 model Target {

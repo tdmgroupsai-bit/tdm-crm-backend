@@ -8,6 +8,7 @@ import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/curre
 import { AttendanceService } from '../services/attendance.service';
 import { CheckInDto } from '../dto/check-in.dto';
 import { CheckOutDto } from '../dto/check-out.dto';
+import { LocationPingDto } from '../dto/location-ping.dto';
 import { AttendanceRangeQueryDto } from '../dto/attendance-range-query.dto';
 
 @ApiTags('attendance')
@@ -27,6 +28,12 @@ export class AttendanceController {
   @ApiOperation({ summary: "Mark today's check-out time, with the mandatory end-of-day work summary and the leads worked on" })
   checkOut(@CurrentUser() actor: AuthenticatedUser, @Body() dto: CheckOutDto) {
     return this.attendanceService.checkOut(actor, dto);
+  }
+
+  @Post('location')
+  @ApiOperation({ summary: "Record a location ping for the caller's open work day (sent ~every 20 min while the CRM is open)" })
+  recordLocation(@CurrentUser() actor: AuthenticatedUser, @Body() dto: LocationPingDto) {
+    return this.attendanceService.recordLocation(actor, dto);
   }
 
   @Get('today')
@@ -65,5 +72,16 @@ export class AttendanceController {
     @Query() query: AttendanceRangeQueryDto,
   ) {
     return this.attendanceService.getEmployeeAttendance(actor, employeeId, query);
+  }
+
+  @Get(':employeeId/locations')
+  @ApiQuery({ name: 'date', required: false, example: '2026-12-15' })
+  @ApiOperation({ summary: "An employee's check-in point and location trail for a day (self, their Manager, or Admin)" })
+  getEmployeeLocations(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Param('employeeId') employeeId: string,
+    @Query('date') date?: string,
+  ) {
+    return this.attendanceService.getEmployeeLocations(actor, employeeId, date);
   }
 }

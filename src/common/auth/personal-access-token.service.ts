@@ -1,5 +1,5 @@
 import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { OrganizationStatus, Prisma, UserRole } from '@prisma/client';
+import { OrganizationStatus, Prisma } from '@prisma/client';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuthenticatedUser } from '../decorators/current-user.decorator';
@@ -51,9 +51,6 @@ export class PersonalAccessTokenService {
   async create(actor: AuthenticatedUser, name: string, lifetimeDays = DEFAULT_LIFETIME_DAYS): Promise<CreatedPersonalAccessToken> {
     if (actor.tokenId) {
       throw new ForbiddenException('A personal access token cannot create other tokens.');
-    }
-    if (actor.role === UserRole.SUPER_ADMIN) {
-      throw new ForbiddenException('Super Admin accounts cannot have personal access tokens.');
     }
 
     const now = new Date();
@@ -129,7 +126,6 @@ export class PersonalAccessTokenService {
       !user.isActive ||
       user.isDeleted ||
       !user.isVerified ||
-      user.role === UserRole.SUPER_ADMIN ||
       user.organization.status !== OrganizationStatus.ACTIVE
     ) {
       return null;

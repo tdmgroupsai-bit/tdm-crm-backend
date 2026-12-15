@@ -20,10 +20,13 @@ describe('PersonalAccessTokenService.create', () => {
     assert.ok(days > 29.9 && days <= 30);
   });
 
-  it('refuses tokens made with a token, and Super Admins', async () => {
+  it('refuses tokens made with a token, but now allows Super Admins', async () => {
     const { service } = setup();
     await assert.rejects(service.create({ ...AGENT, tokenId: 'pat-1' }, 'x'), ForbiddenException);
-    await assert.rejects(service.create({ ...AGENT, role: UserRole.SUPER_ADMIN }, 'x'), ForbiddenException);
+    // Super Admins may now hold tokens, so the AI connector can act as one
+    // (e.g. to create organizations) instead of needing the dashboard.
+    const created = await service.create({ ...AGENT, role: UserRole.SUPER_ADMIN }, 'Claude');
+    assert.match(created.token, /^tdm_pat_[A-Za-z0-9_-]{43}$/);
   });
 
   it('keeps at most 20 working tokens, revoking the least recently used', async () => {
@@ -72,6 +75,13 @@ describe('PersonalAccessTokenService.authenticate', () => {
       assert.equal(await fake.service.authenticate(token), null);
     });
   }
+
+  it('now accepts a Super Admin user (previously rejected)', async () => {
+    const fake = setup();
+    fake.user.role = UserRole.SUPER_ADMIN;
+    const { token } = await fake.service.create(AGENT, 'Claude');
+    assert.ok(await fake.service.authenticate(token));
+  });
 
   it('rejects unknown and malformed tokens', async () => {
     const { service } = setup();
