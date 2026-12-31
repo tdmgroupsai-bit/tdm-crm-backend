@@ -22,7 +22,7 @@ export class UpdateProjectDto extends ProjectFieldsDto {
   @IsNotEmpty()
   zone?: string;
 
-  @ApiProperty({ required: false, example: 'Bicholi Mardana, Indore' })
+  @ApiProperty({ required: false, example: 'Andheri West, Mumbai' })
   @ifPresent
   @Transform(trim)
   @IsString()

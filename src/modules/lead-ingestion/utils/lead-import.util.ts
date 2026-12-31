@@ -98,7 +98,7 @@ export const IMPORT_COLUMNS: ImportColumn[] = [
     header: 'Interested Location',
     aliases: ['Location', 'City', 'Area', 'Preferred Location', 'Locality'],
     hint: 'Optional.',
-    example: 'Vijay Nagar, Indore',
+    example: 'Andheri West, Mumbai',
   },
   {
     field: 'project',

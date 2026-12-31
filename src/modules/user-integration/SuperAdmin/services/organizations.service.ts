@@ -8,6 +8,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { OrganizationStatus, Prisma, UserRole, VerificationTokenType } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
+import * as crypto from 'crypto';
 import { PrismaService } from '../../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
 import { EmailDeliveryStatus, MailService } from '../../../mail/mail.service';
@@ -23,6 +24,15 @@ import { HierarchyService } from '../../../../common/access/hierarchy.service';
 import { AccessService } from '../../../../common/access/access.service';
 
 const SALT_ROUNDS = 12;
+
+/**
+ * A strong starting password for an invited admin when the caller (e.g. the AI
+ * connector creating an org) didn't supply one. It is emailed to the admin as
+ * their temporary password and never returned in any API response.
+ */
+function generateTempPassword(): string {
+  return `Tdm-${crypto.randomBytes(9).toString('base64url')}7a`;
+}
 
 @Injectable()
 export class OrganizationsService {
@@ -91,7 +101,8 @@ export class OrganizationsService {
     // into existence already verified. The org gets the 8 default
     // designations, and its first admin is the Managing Director and a
     // system admin (role stays ADMIN, the legacy value for MD).
-    const adminPasswordHash = await bcrypt.hash(dto.admin.adminPassword, SALT_ROUNDS);
+    const adminPassword = dto.admin.adminPassword ?? generateTempPassword();
+    const adminPasswordHash = await bcrypt.hash(adminPassword, SALT_ROUNDS);
 
     const { organization, admin } = await this.prisma.$transaction(async (tx) => {
       const org = await tx.organization.create({
@@ -163,7 +174,7 @@ export class OrganizationsService {
         to: admin.email,
         orgName: organization.name,
         adminName: admin.firstName,
-        tempPassword: dto.admin.adminPassword,
+        tempPassword: adminPassword,
         verifyUrl: this.buildVerifyUrl(token),
       }),
     );
@@ -193,7 +204,8 @@ export class OrganizationsService {
       throw new ConflictException('A user with this email already exists in this organization');
     }
 
-    const passwordHash = await bcrypt.hash(dto.adminPassword, SALT_ROUNDS);
+    const adminPassword = dto.adminPassword ?? generateTempPassword();
+    const passwordHash = await bcrypt.hash(adminPassword, SALT_ROUNDS);
 
     const admin = await this.prisma.$transaction(async (tx) => {
       const mdId = await mdDesignationId(tx, organizationId);
@@ -235,7 +247,7 @@ export class OrganizationsService {
         to: admin.email,
         orgName: organization.name,
         adminName: admin.firstName,
-        tempPassword: dto.adminPassword,
+        tempPassword: adminPassword,
         verifyUrl: this.buildVerifyUrl(token),
       }),
     );

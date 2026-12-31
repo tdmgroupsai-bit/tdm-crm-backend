@@ -1,20 +1,45 @@
 name: Deploy backend
 
+# On every push to main: build and test (ci.yml), then deploy to the VPS.
+#
+# The SSH key in DEPLOY_SSH_KEY is locked on the server to one command
+# (authorized_keys: restrict,command="/opt/tdm-crm/deploy.sh"), so it can only
+# run the deploy script: pull main, build, migrate, restart, health check.
+#
+# Repository secrets:
+#   DEPLOY_HOST      server IP or hostname
+#   DEPLOY_USER      SSH user (deploy)
+#   DEPLOY_SSH_KEY   private key whose public half is in that user's authorized_keys
+#   DEPLOY_HOST_KEY  the server's host key line (ssh-keyscan -t ed25519 <host>)
+
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   deploy:
+    needs: test
     runs-on: ubuntu-latest
     steps:
-      - name: SSH in and redeploy
-        uses: appleboy/ssh-action@v1.2.0
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script: |
-            cd /opt/rcrm-backend
-            git pull origin main
-            docker compose up -d --build backend
+      - name: Deploy over SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_HOST_KEY" > ~/.ssh/known_hosts
+          # The server ignores the command sent and runs /opt/tdm-crm/deploy.sh.
+          ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "$DEPLOY_USER@$DEPLOY_HOST" deploy

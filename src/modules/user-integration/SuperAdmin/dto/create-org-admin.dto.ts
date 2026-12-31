@@ -1,6 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsEmail, IsNotEmpty, IsString, MinLength } from 'class-validator';
+import { IsEmail, IsNotEmpty, IsOptional, IsString, MinLength } from 'class-validator';
 
 export class CreateOrgAdminDto {
   // Lower-cased on the way in: login looks the account up by
@@ -11,9 +11,16 @@ export class CreateOrgAdminDto {
   @IsEmail()
   adminEmail!: string;
 
-  @ApiProperty({ example: 'StrongPass@123' })
+  @ApiProperty({
+    required: false,
+    example: 'StrongPass@123',
+    description:
+      'Optional. Leave it out and a strong temporary password is generated and emailed to the admin with their verification link (the AI connector never sets or sees it).',
+  })
+  @IsOptional()
+  @IsString()
   @MinLength(8)
-  adminPassword!: string;
+  adminPassword?: string;
 
   @ApiProperty({ example: 'Jane' })
   @IsNotEmpty()
