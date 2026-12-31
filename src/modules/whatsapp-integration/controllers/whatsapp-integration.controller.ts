@@ -1,18 +1,19 @@
 import { Body, Controller, Delete, Get, Patch, Post, UseGuards } from '@nestjs/common';
-import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { SessionOnly } from '../../../common/auth/session-only.decorator';
-import { RolesGuard } from '../../../common/guards/roles.guard';
-import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/access/require-permission.decorator';
+import { hasPermission } from '../../../common/access/access.util';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { WhatsAppIntegrationService } from '../services/whatsapp-integration.service';
 import { ConnectWhatsAppIntegrationDto } from '../dto/connect-whatsapp-integration.dto';
 import { UpdateWhatsAppIntegrationDto } from '../dto/update-whatsapp-integration.dto';
 
-// Admin/Super Admin only, same as platform-integrations — this is org-wide
-// WhatsApp API credential configuration, not a per-user setting.
-@UseGuards(JwtAuthGuard, RolesGuard)
-@Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
+// `settings.manage` (MD, Directors, system admins), same as
+// platform-integrations — this is org-wide WhatsApp API credential
+// configuration, not a per-user setting. Only the status read (GET) is open
+// to everyone; it's marked with an empty @RequirePermission() to override.
+@UseGuards(JwtAuthGuard)
+@RequirePermission('settings.manage')
 @Controller('integrations/whatsapp')
 export class WhatsAppIntegrationController {
   constructor(private readonly service: WhatsAppIntegrationService) {}
@@ -27,15 +28,15 @@ export class WhatsAppIntegrationController {
     return this.service.connect(user.organizationId, dto);
   }
 
-  // Read-only status check — opened up to every role (not just Admin/Super
-  // Admin) so the WhatsApp Inbox page can tell whether to show real
+  // Read-only status check — opened up to everyone (not just people who
+  // manage settings) so the WhatsApp Inbox page can tell whether to show real
   // conversations or its "not connected yet" demo preview, regardless of
-  // who's viewing it. Non-admins get a status-only view with no Meta
+  // who's viewing it. Everyone without `settings.manage` gets a status-only view with no Meta
   // account identifiers or webhook URL.
-  @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.PRESALES, UserRole.POSTSALES, UserRole.AGENT)
+  @RequirePermission()
   @Get()
   get(@CurrentUser() user: AuthenticatedUser) {
-    return this.service.getForOrg(user.organizationId, user.role);
+    return this.service.getForOrg(user.organizationId, hasPermission(user, 'settings.manage'));
   }
 
   @Post('reveal-verify-token')

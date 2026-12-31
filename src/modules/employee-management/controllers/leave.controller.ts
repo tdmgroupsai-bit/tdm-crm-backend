@@ -1,9 +1,9 @@
 import { Body, Controller, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
-import { LeaveStatus, UserRole } from '@prisma/client';
+import { LeaveStatus } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
-import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/access/require-permission.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { LeaveService } from '../services/leave.service';
 import { ApplyLeaveDto } from '../dto/apply-leave.dto';
@@ -17,7 +17,7 @@ export class LeaveController {
   constructor(private readonly leaveService: LeaveService) {}
 
   @Post('apply')
-  @ApiOperation({ summary: 'Apply for leave for a date range, pending Manager approval' })
+  @ApiOperation({ summary: 'Apply for leave for a date range, pending approval by the manager (or next active senior)' })
   apply(@CurrentUser() actor: AuthenticatedUser, @Body() dto: ApplyLeaveDto) {
     return this.leaveService.apply(actor, dto);
   }
@@ -29,29 +29,31 @@ export class LeaveController {
   }
 
   @Get('team/pending')
-  @Roles(UserRole.MANAGER)
-  @ApiOperation({ summary: "Pending leave requests from the Manager's direct team" })
+  @ApiOperation({
+    summary: 'Pending leave requests from everyone below the caller, with the routed approver and whether the caller can decide each',
+  })
   getTeamPending(@CurrentUser() actor: AuthenticatedUser) {
     return this.leaveService.getTeamPending(actor);
   }
 
   @Get('org')
-  @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
+  @RequirePermission('scope.org')
   @ApiQuery({ name: 'status', required: false, enum: LeaveStatus })
-  @ApiOperation({ summary: 'All leave requests org-wide, optionally filtered by status (Admin/Super Admin only)' })
+  @ApiOperation({ summary: 'All leave requests org-wide, optionally filtered by status (MD / system admin)' })
   getOrg(@CurrentUser() actor: AuthenticatedUser, @Query('status') status?: LeaveStatus) {
     return this.leaveService.getOrgLeaveRequests(actor, status);
   }
 
   @Patch(':id/approve')
-  @Roles(UserRole.MANAGER, UserRole.ADMIN, UserRole.SUPER_ADMIN)
-  @ApiOperation({ summary: 'Approve a leave request; backfills attendance as On-Leave for the requested dates' })
+  @ApiOperation({
+    summary:
+      "Approve a leave request (applicant's manager, the next active senior if the manager is unavailable, or MD/system admin); backfills attendance as On-Leave",
+  })
   approve(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: ReviewLeaveDto) {
     return this.leaveService.approve(actor, id, dto);
   }
 
   @Patch(':id/reject')
-  @Roles(UserRole.MANAGER, UserRole.ADMIN, UserRole.SUPER_ADMIN)
   @ApiOperation({ summary: 'Reject a leave request' })
   reject(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: ReviewLeaveDto) {
     return this.leaveService.reject(actor, id, dto);

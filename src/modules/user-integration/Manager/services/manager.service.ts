@@ -19,6 +19,13 @@ import { CreateTeamMemberDto } from '../dto/create-team-member.dto';
 import { UpdateTeamMemberDto } from '../dto/update-team-member.dto';
 import { TeamMemberQueryDto } from '../dto/team-member-query.dto';
 import { TeamMemberResponseDto } from '../dto/team-response-dto';
+import { PeopleService } from '../../../people/services/people.service';
+import {
+  assertCanManageLegacy,
+  defaultManagerId,
+  designationIdForLegacyRole,
+  legacyTeamWhere,
+} from '../../common/legacy-accounts';
 
 // Roles a manager is allowed to create/see/manage under this module.
 const MANAGEABLE_ROLES: UserRole[] = [UserRole.AGENT, UserRole.PRESALES, UserRole.POSTSALES];
@@ -37,6 +44,7 @@ export class ManagerService {
     private readonly mailService: MailService,
     private readonly verificationService: VerificationService,
     private readonly userDeletionService: UserDeletionService,
+    private readonly people: PeopleService,
   ) {}
 
   private buildVerifyUrl(token: string): string {
@@ -54,7 +62,30 @@ export class ManagerService {
     return `${frontendUrl.replace(/\/$/, '')}/verify-email?token=${token}`;
   }
 
+  /**
+   * Adds an SE (whatever sales role is asked for) under `managerId` — someone
+   * in the caller's team — or the caller, through PeopleService (designation
+   * check, hierarchy rebuild, notifications up the chain, invite email).
+   */
   async createTeamMember(actor: AuthenticatedUser, dto: CreateTeamMemberDto): Promise<TeamMemberResponseDto> {
+    if (actor.access) {
+      const created = await this.people.create(actor, {
+        email: dto.email,
+        password: dto.password,
+        firstName: dto.firstName,
+        lastName: dto.lastName,
+        phone: dto.phone,
+        designationId: await designationIdForLegacyRole(this.prisma, actor.organizationId, dto.role),
+        managerId: await defaultManagerId(this.prisma, actor, dto.managerId),
+        projectIds: dto.projectIds,
+      });
+      const fullUser = await this.prisma.user.findUniqueOrThrow({
+        where: { id: created.id },
+        include: { projectAssignments: { include: { project: true } } },
+      });
+      return { ...this.toTeamMemberResponse(fullUser), emailDelivery: created.emailDelivery };
+    }
+
     const existing = await this.prisma.user.findUnique({
       where: { organizationId_email: { organizationId: actor.organizationId, email: dto.email } },
     });
@@ -148,10 +179,11 @@ export class ManagerService {
     return { success: true };
   }
 
+  /** Sales executives (SSE / SE) anywhere below the caller — the whole org for the MD / a system admin. */
   async findTeamMembers(actor: AuthenticatedUser, query: TeamMemberQueryDto) {
     const where: Prisma.UserWhereInput = {
       organizationId: actor.organizationId,
-      managerId: actor.userId,
+      ...legacyTeamWhere(actor),
       role: { in: MANAGEABLE_ROLES },
       isDeleted: false,
     };
@@ -182,18 +214,29 @@ export class ManagerService {
     return this.assertOwnsTeamMember(actor, id);
   }
 
+  /**
+   * Name and phone are edited here; switching `isActive` goes through
+   * PeopleService for signed-in people (needs `users.move`; deactivating
+   * shares their open leads round-robin across their manager's team).
+   */
   async updateTeamMember(actor: AuthenticatedUser, id: string, dto: UpdateTeamMemberDto): Promise<User> {
-    await this.assertOwnsTeamMember(actor, id);
+    const member = await this.assertOwnsTeamMember(actor, id);
+    const togglesActive = dto.isActive !== undefined && dto.isActive !== member.isActive && !!actor.access;
 
-    return this.prisma.user.update({
+    const updated = await this.prisma.user.update({
       where: { id },
       data: {
         ...(dto.firstName !== undefined ? { firstName: dto.firstName } : {}),
         ...(dto.lastName !== undefined ? { lastName: dto.lastName } : {}),
         ...(dto.phone !== undefined ? { phone: dto.phone } : {}),
-        ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+        ...(dto.isActive !== undefined && !togglesActive ? { isActive: dto.isActive } : {}),
       },
     });
+    if (!togglesActive) return updated;
+
+    if (dto.isActive) await this.people.reactivate(actor, id);
+    else await this.people.deactivate(actor, id, { leadsMode: 'ROUND_ROBIN_TEAM' });
+    return this.prisma.user.findUniqueOrThrow({ where: { id } });
   }
 
   async assignToProject(actor: AuthenticatedUser, teamMemberId: string, projectId: string) {
@@ -254,12 +297,13 @@ export class ManagerService {
     return { message: 'Team member deleted successfully', id };
   }
 
+  /** A sales executive strictly below the caller (anyone for the MD / a system admin). */
   private async assertOwnsTeamMember(actor: AuthenticatedUser, teamMemberId: string): Promise<User> {
     const user = await this.prisma.user.findFirst({
       where: {
         id: teamMemberId,
         organizationId: actor.organizationId,
-        managerId: actor.userId,
+        ...legacyTeamWhere(actor),
         role: { in: MANAGEABLE_ROLES },
         isDeleted: false,
       },
@@ -268,6 +312,7 @@ export class ManagerService {
     if (!user) {
       throw new NotFoundException('Team member not found under your management');
     }
+    if (actor.access) assertCanManageLegacy(actor, user, 'a team member');
 
     return user;
   }

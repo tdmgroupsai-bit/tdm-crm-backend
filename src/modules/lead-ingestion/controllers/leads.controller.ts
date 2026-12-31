@@ -20,10 +20,9 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiBody, ApiConsumes, ApiHeader, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
 import type { Response } from 'express';
-import { LeadImportAllocationMode, LeadSource, LeadStatus, UserRole } from '@prisma/client';
+import { LeadImportAllocationMode, LeadSource, LeadStatus } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
-import { RolesGuard } from '../../../common/guards/roles.guard';
-import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/access/require-permission.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { LeadsService } from '../services/leads.service';
 import { LeadImportService } from '../services/lead-import.service';
@@ -44,6 +43,7 @@ import { DeleteLeadDto } from '../dto/delete-lead.dto';
 import { BulkDeleteLeadsDto } from '../dto/bulk-delete-leads.dto';
 import { BulkAssignLeadsDto } from '../dto/bulk-assign-leads.dto';
 import { UpdateLeadDetailsDto } from '../dto/update-lead-details.dto';
+import { AddLeadCollaboratorDto } from '../dto/add-lead-collaborator.dto';
 
 // Maps each external portal source to the env var holding its shared webhook secret.
 const PORTAL_SECRET_ENV_KEY: Partial<Record<LeadSource, string>> = {
@@ -63,8 +63,8 @@ export class LeadsController {
   ) {}
 
   @Post('import')
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.ADMIN, UserRole.MANAGER)
+  @UseGuards(JwtAuthGuard)
+  @RequirePermission('leads.import')
   @ApiBearerAuth('access-token')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_IMPORT_FILE_BYTES, files: 1 } }))
   @ApiConsumes('multipart/form-data')
@@ -80,13 +80,14 @@ export class LeadsController {
     },
   })
   @ApiOperation({
-    summary: 'Upload leads from an Excel (.xlsx) or CSV sheet (Admin or Manager)',
+    summary: 'Upload leads from an Excel (.xlsx) or CSV sheet (needs leads.import)',
     description:
-      'The file is checked immediately and kept for the Admin to download; its rows are then imported in the ' +
-      "background. `allocationMode` says who gets the leads: every Manager's presales team (ALL_TEAMS), or the " +
-      'Managers named in `managerIds` — each an equal share, kept to themselves (MANAGERS_ONLY) or spread across ' +
-      'themselves and their presales team (MANAGERS_AND_TEAMS) — or the people in `customAllocations`, each with ' +
-      'their own number of leads (CUSTOM). Poll GET /leads/imports/:id for progress and the per-row outcome.',
+      'The file is checked immediately and kept for download; its rows are then imported in the background. ' +
+      '`allocationMode` says who gets the leads: everyone who receives leads, one after another — the whole ' +
+      'organization for org-wide people, otherwise the uploader’s team (ALL_TEAMS); or the managers named in ' +
+      '`managerIds` — each an equal share, kept to themselves (MANAGERS_ONLY) or spread across the people in their ' +
+      'team who receive leads (MANAGERS_AND_TEAMS) — or the people in `customAllocations`, each with their own ' +
+      'number of leads (CUSTOM). Poll GET /leads/imports/:id for progress and the per-row outcome.',
   })
   importLeads(
     @CurrentUser() actor: AuthenticatedUser,
@@ -97,14 +98,14 @@ export class LeadsController {
   }
 
   @Post('import/preview')
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.ADMIN, UserRole.MANAGER)
+  @UseGuards(JwtAuthGuard)
+  @RequirePermission('leads.import')
   @ApiBearerAuth('access-token')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_IMPORT_FILE_BYTES, files: 1 } }))
   @ApiConsumes('multipart/form-data')
   @ApiBody({ schema: { type: 'object', properties: { file: { type: 'string', format: 'binary' } } } })
   @ApiOperation({
-    summary: 'Count the leads in a sheet before uploading it (Admin or Manager)',
+    summary: 'Count the leads in a sheet before uploading it (needs leads.import)',
     description:
       'Reads the sheet without saving anything and reports how many rows would become new leads, how many are ' +
       'already in the CRM (or repeat an earlier row) and how many can’t be read — what a custom split has to give out.',
@@ -114,41 +115,43 @@ export class LeadsController {
   }
 
   @Get('import/template')
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.ADMIN, UserRole.MANAGER)
+  @UseGuards(JwtAuthGuard)
+  @RequirePermission('leads.import')
   @ApiBearerAuth('access-token')
   @Header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
   @Header('Content-Disposition', 'attachment; filename="lead-upload-template.xlsx"')
-  @ApiOperation({ summary: 'Download the Excel template for uploading leads (Admin or Manager)' })
+  @ApiOperation({ summary: 'Download the Excel template for uploading leads (needs leads.import)' })
   async importTemplate() {
     return new StreamableFile(await this.leadImportService.buildTemplate());
   }
 
   @Get('imports')
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.ADMIN)
+  @UseGuards(JwtAuthGuard)
+  @RequirePermission('leads.import')
   @ApiBearerAuth('access-token')
   @ApiOperation({
-    summary: 'Every uploaded lead sheet, newest first — who uploaded it, when, who it was shared with and its outcome (Admin only)',
+    summary:
+      'Uploaded lead sheets, newest first — who uploaded it, when, who it was shared with and its outcome. Org-wide ' +
+      'people see every upload; others the ones they or their team uploaded (needs leads.import)',
   })
   listImports(@CurrentUser() actor: AuthenticatedUser, @Query() query: LeadImportQueryDto) {
     return this.leadImportService.listBatches(actor, query.page, query.pageSize);
   }
 
   @Get('imports/:id')
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.ADMIN, UserRole.MANAGER)
+  @UseGuards(JwtAuthGuard)
+  @RequirePermission('leads.import')
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: 'Progress and outcome of a lead upload (Admin, or the Manager who uploaded it)' })
+  @ApiOperation({ summary: 'Progress and outcome of a lead upload — one the caller or their team uploaded, or any, when org-wide' })
   getImport(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
     return this.leadImportService.getBatch(actor, id);
   }
 
   @Get('imports/:id/file')
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.ADMIN)
+  @UseGuards(JwtAuthGuard)
+  @RequirePermission('leads.export')
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: 'Download an uploaded lead sheet exactly as it was uploaded (Admin only)' })
+  @ApiOperation({ summary: 'Download an uploaded lead sheet exactly as it was uploaded (needs leads.export)' })
   async downloadImportFile(
     @CurrentUser() actor: AuthenticatedUser,
     @Param('id') id: string,
@@ -164,14 +167,14 @@ export class LeadsController {
   }
 
   @Delete('imports/:id/leads')
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.MANAGER)
+  @UseGuards(JwtAuthGuard)
+  @RequirePermission('leads.delete')
   @ApiBearerAuth('access-token')
   @ApiOperation({
-    summary: 'Permanently delete every lead that came from one uploaded Excel sheet',
+    summary: 'Permanently delete every lead that came from one uploaded Excel sheet (needs leads.delete)',
     description:
-      'Admins delete all of the sheet’s leads; a Manager the ones in their own team. The upload stays in the ' +
-      'upload history. The body must carry `confirmation: "delete"`.',
+      'Org-wide people delete all of the sheet’s leads; anyone else the ones held in their own team. The upload ' +
+      'stays in the upload history. The body must carry `confirmation: "delete"`.',
   })
   removeImportLeads(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() _dto: DeleteLeadDto) {
     return this.leadsService.removeImportBatchLeads(actor, id);
@@ -180,7 +183,12 @@ export class LeadsController {
   @Post('manual')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: 'Manually create a lead (e.g. a walk-in), captured by an agent or manager' })
+  @ApiOperation({
+    summary: 'Manually create a lead (e.g. a walk-in)',
+    description:
+      'Anyone may keep a lead they add. Handing it to someone else (`assignedToId`) needs leads.reassign and stays ' +
+      'inside the caller’s team (anyone, for org-wide people); without it the lead goes into the rotation.',
+  })
   createManual(@CurrentUser() actor: AuthenticatedUser, @Body() dto: CreateLeadManualDto) {
     return this.leadsService.createManual(actor, dto);
   }
@@ -232,12 +240,13 @@ export class LeadsController {
 
   @Patch(':id/assign')
   @UseGuards(JwtAuthGuard)
+  @RequirePermission('leads.reassign')
   @ApiBearerAuth('access-token')
   @ApiOperation({
-    summary: 'Manually (re)assign a lead to someone',
+    summary: 'Manually (re)assign a lead to someone (needs leads.reassign)',
     description:
-      'Admins can move any lead — hot platform leads included — to any active user in the org. Managers can move ' +
-      'their own and their team’s leads to themselves, their team, or another Manager.',
+      'Org-wide people can move any lead to any active user in the org. Everyone else can move the leads held in ' +
+      'their team (at any depth) to themselves or someone in their team.',
   })
   assign(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: AssignLeadDto) {
     return this.leadsService.assign(actor, id, dto.assignedToId);
@@ -246,7 +255,12 @@ export class LeadsController {
   @Patch(':id/status')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: "Change a lead's status (the assignee, their manager, or an admin/super admin)" })
+  @ApiOperation({
+    summary: "Change a lead's status (whoever can work on the lead: its assignee, their seniors, org-wide people and its collaborators)",
+    description:
+      'Moving to CONVERTED fixes the credit for the sale: convertedById (the assignee), their region and segment, ' +
+      'and convertedChainIds (the assignee and every senior above them). Moving away from CONVERTED clears them.',
+  })
   updateStatus(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: UpdateLeadStatusDto) {
     return this.leadsService.updateStatus(actor, id, dto);
   }
@@ -273,7 +287,7 @@ export class LeadsController {
   @ApiOperation({
     summary: 'Record a site visit that took place, with one photo — moves the lead to In Progress → Site visit done',
     description:
-      'Same people as a status change: the assignee, their Manager, or an Admin/Super Admin. Also sets the lead\'s ' +
+      'Same people as a status change: whoever can work on the lead. Also sets the lead\'s ' +
       'site visit date to the visit time and its visit status to Done. Photo: JPG, PNG or WEBP, up to 15 MB.',
   })
   createSiteVisit(
@@ -316,17 +330,18 @@ export class LeadsController {
   @Patch(':id/follow-up')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: "Update a lead's follow-up tracking details (the assignee, their manager, or an admin/super admin)" })
+  @ApiOperation({ summary: "Update a lead's follow-up tracking details (whoever can work on the lead)" })
   updateFollowUp(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: UpdateLeadFollowUpDto) {
     return this.leadsService.updateFollowUp(actor, id, dto);
   }
 
   @Post('lost/shuffle')
   @UseGuards(JwtAuthGuard)
+  @RequirePermission('leads.reassign')
   @ApiBearerAuth('access-token')
   @ApiOperation({
     summary:
-      'Manually shuffle lost leads to different team members (never back to whoever lost them) — omit leadIds to shuffle every lost lead in scope',
+      'Manually shuffle lost leads to different team members (never back to whoever lost them) — omit leadIds to shuffle every lost lead in scope (needs leads.reassign)',
   })
   shuffleLostLeads(@CurrentUser() actor: AuthenticatedUser, @Body() dto: ShuffleLostLeadsDto) {
     return this.leadsService.shuffleLostLeads(actor, dto.leadIds);
@@ -334,13 +349,14 @@ export class LeadsController {
 
   @Post('bulk-assign')
   @UseGuards(JwtAuthGuard)
+  @RequirePermission('leads.reassign')
   @ApiBearerAuth('access-token')
   @ApiOperation({
-    summary: 'Assign several leads to one person at once',
+    summary: 'Assign several leads to one person at once (needs leads.reassign)',
     description:
       'Same rules as PATCH /leads/:id/assign, checked per lead — any lead that can’t be moved is skipped and listed ' +
-      'in `skipped` with the reason. Admins can move leads to anyone in the org; Managers to themselves, their team, ' +
-      'or another Manager.',
+      'in `skipped` with the reason. Org-wide people can move leads to anyone in the org; everyone else to ' +
+      'themselves or someone in their team.',
   })
   bulkAssign(@CurrentUser() actor: AuthenticatedUser, @Body() dto: BulkAssignLeadsDto) {
     return this.leadsService.assignMany(actor, dto.leadIds, dto.assignedToId);
@@ -350,19 +366,25 @@ export class LeadsController {
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('access-token')
   @ApiOperation({
-    summary: 'Permanently delete several leads at once',
+    summary: 'Permanently delete several leads at once (needs leads.delete)',
     description:
-      'Same rules as DELETE /leads/:id — Admins any lead, Managers the manually added and Excel-uploaded leads in ' +
-      'their team; others are skipped. The body must carry `confirmation: "delete"`.',
+      'Same rules as DELETE /leads/:id — org-wide people any lead, anyone else the leads held in their team; ' +
+      'others are skipped. The body must carry `confirmation: "delete"`.',
   })
+  @RequirePermission('leads.delete')
   bulkDelete(@CurrentUser() actor: AuthenticatedUser, @Body() dto: BulkDeleteLeadsDto) {
     return this.leadsService.removeMany(actor, dto.leadIds);
   }
 
   @Get('team-performance')
   @UseGuards(JwtAuthGuard)
+  @RequirePermission('reports.view')
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: 'Per-executive lead volume, visit/booking activity, and conversion rates (Manager/Admin/Super Admin only)' })
+  @ApiOperation({
+    summary:
+      'Per-person lead volume, visit/booking activity, conversion rates, credited conversions and collaborations — for ' +
+      'the caller’s team, or the whole org when org-wide (needs reports.view)',
+  })
   getTeamPerformance(@CurrentUser() actor: AuthenticatedUser) {
     return this.leadsService.getTeamPerformance(actor);
   }
@@ -389,7 +411,9 @@ export class LeadsController {
   @Get()
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: 'List leads scoped to the organization (and own assignments, for individual contributors)' })
+  @ApiOperation({
+    summary: 'List the leads the caller works on: their team’s and the ones they collaborate on (every lead, when org-wide)',
+  })
   @ApiQuery({
     name: 'include',
     required: false,
@@ -420,9 +444,50 @@ export class LeadsController {
   @Get(':id')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: 'Fetch a single lead with its full activity log' })
+  @ApiOperation({
+    summary: 'Fetch a single lead with its full activity log',
+    description:
+      'Also returns `collaborators` (as GET /leads/:id/collaborators), `assignedTo.designation` ({ code, name } or ' +
+      'null), `viewOnly` (collaborators count as having full access) and `canRequestTakeover` (whether the caller ' +
+      'can ask to take this lead over — see POST /approvals/lead-takeover).',
+  })
   findOne(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
     return this.leadsService.findOne(actor, id);
+  }
+
+  @Get(':id/collaborators')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary: "A lead's collaborators, first added first (anyone who can open the lead)",
+    description: 'Each: { userId, name, designationName, note, addedBy: { id, name }, createdAt }.',
+  })
+  listCollaborators(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
+    return this.leadsService.listCollaborators(actor, id);
+  }
+
+  @Post(':id/collaborators')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary: 'Add someone to work on a lead alongside its assignee',
+    description:
+      'For whoever can work on the lead. Any active member of the organization other than the assignee can be ' +
+      'added; they can then see and work on the lead, but the sale stays credited to the assignee. They are ' +
+      'notified and the lead’s timeline notes it. Returns the lead’s collaborators.',
+  })
+  addCollaborator(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: AddLeadCollaboratorDto) {
+    return this.leadsService.addCollaborator(actor, id, dto.userId, dto.note);
+  }
+
+  @Delete(':id/collaborators/:userId')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary: "Take someone off a lead's collaborators (whoever can work on the lead) — returns the remaining collaborators",
+  })
+  removeCollaborator(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Param('userId') userId: string) {
+    return this.leadsService.removeCollaborator(actor, id, userId);
   }
 
   // Declared after `PATCH seen` so "seen" isn't captured as a lead id.
@@ -432,9 +497,8 @@ export class LeadsController {
   @ApiOperation({
     summary: "Edit a lead's details — name, numbers, email, project, interest, budget, referral",
     description:
-      'Admins/Super Admins can edit any lead; Managers the manually added and Excel-uploaded leads in their own team; ' +
-      'the person a lead is assigned to, that lead. ' +
-      'The org\'s Admins are notified of exactly what changed.',
+      'Whoever can work on the lead: its assignee, their seniors, org-wide people and its collaborators. ' +
+      'The org-wide people and the assignee\'s seniors are notified of exactly what changed.',
   })
   updateDetails(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: UpdateLeadDetailsDto) {
     return this.leadsService.updateDetails(actor, id, dto);
@@ -442,12 +506,13 @@ export class LeadsController {
 
   @Delete(':id')
   @UseGuards(JwtAuthGuard)
+  @RequirePermission('leads.delete')
   @ApiBearerAuth('access-token')
   @ApiOperation({
-    summary: 'Permanently delete a lead',
+    summary: 'Permanently delete a lead (needs leads.delete)',
     description:
-      'Admins/Super Admins can delete any lead, whatever its status or assignee; Managers the manually added and ' +
-      'Excel-uploaded leads in their own team. The org\'s Admins are notified with a snapshot of the deleted lead. ' +
+      'Org-wide people can delete any lead, whatever its status or assignee; anyone else the leads held in their ' +
+      'own team. The org-wide people and the assignee\'s seniors are notified with a snapshot of the deleted lead. ' +
       'The body must carry `confirmation: "delete"` — the typed confirmation from the second dialog step.',
   })
   remove(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() _dto: DeleteLeadDto) {

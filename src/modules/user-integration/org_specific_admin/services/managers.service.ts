@@ -17,9 +17,23 @@ import { UserDeletionService } from '../../../../common/services/user-deletion.s
 import { CreateManagerDto } from '../dto/create-manager.dto';
 import { UpdateManagerDto } from '../dto/update-manager.dto';
 import { DeleteManagerDto } from '../dto/delete-manager.dto';
+import { hasPermission } from '../../../../common/access/access.util';
+import { PeopleService } from '../../../people/services/people.service';
+import {
+  assertCanManageLegacy,
+  defaultManagerId,
+  designationIdForLegacyRole,
+  legacyTeamWhere,
+} from '../../common/legacy-accounts';
 
 const SALT_ROUNDS = 12;
 
+/**
+ * The old "Managers" admin screen. A Manager is anyone with the MANAGER
+ * legacy role (Director down to RM); new ones are added as SSH. Everything is
+ * scoped to the caller's team — the whole org for the MD / a system admin —
+ * and needs `users.manage` (`users.move` to deactivate or delete).
+ */
 @Injectable()
 export class ManagersService {
   constructor(
@@ -29,6 +43,7 @@ export class ManagersService {
     private readonly verificationService: VerificationService,
     private readonly emailChangeService: EmailChangeService,
     private readonly userDeletionService: UserDeletionService,
+    private readonly people: PeopleService,
   ) {}
 
   private buildVerifyUrl(token: string): string {
@@ -47,8 +62,8 @@ export class ManagersService {
   }
 
   private assertAdmin(actor: AuthenticatedUser) {
-    if (actor.role !== UserRole.ADMIN) {
-      throw new ForbiddenException('Only an Admin can manage Managers');
+    if (actor.access ? !hasPermission(actor, 'users.manage') : actor.role !== UserRole.ADMIN) {
+      throw new ForbiddenException('Your designation does not allow you to manage people');
     }
   }
 
@@ -63,12 +78,28 @@ export class ManagersService {
     ) {
       throw new NotFoundException('Manager not found');
     }
+    if (actor.access) assertCanManageLegacy(actor, manager, 'a Manager');
 
     return manager;
   }
 
+  /** Adds an SSH under `managerId` (someone in the caller's team) or the caller, through PeopleService. */
   async createManager(actor: AuthenticatedUser, dto: CreateManagerDto) {
     this.assertAdmin(actor);
+
+    if (actor.access) {
+      const created = await this.people.create(actor, {
+        email: dto.email,
+        password: dto.password,
+        firstName: dto.firstName,
+        lastName: dto.lastName,
+        phone: dto.phone,
+        designationId: await designationIdForLegacyRole(this.prisma, actor.organizationId, UserRole.MANAGER),
+        managerId: await defaultManagerId(this.prisma, actor, dto.managerId),
+      });
+      const { passwordHash: _omit, ...manager } = await this.prisma.user.findUniqueOrThrow({ where: { id: created.id } });
+      return { ...manager, emailDelivery: created.emailDelivery };
+    }
 
     const existing = await this.prisma.user.findUnique({
       where: {
@@ -157,9 +188,12 @@ export class ManagersService {
         organizationId: actor.organizationId,
         role: UserRole.MANAGER,
         isDeleted: false,
+        ...legacyTeamWhere(actor),
       },
       select: {
         id: true,
+        managerId: true,
+        designation: { select: { code: true, name: true, level: true } },
         email: true,
         firstName: true,
         lastName: true,
@@ -215,12 +249,17 @@ export class ManagersService {
     return { ...user, emailDelivery };
   }
 
+  /** For signed-in people this is PeopleService.deactivate: leads round-robin, reports move up (`users.move`). */
   async deactivateManager(actor: AuthenticatedUser, id: string) {
     this.assertAdmin(actor);
     const manager = await this.getOrgScopedManager(actor, id);
 
     if (!manager.isActive) {
       throw new ConflictException('Manager is already deactivated');
+    }
+    if (actor.access) {
+      await this.people.deactivate(actor, id, { leadsMode: 'ROUND_ROBIN_TEAM' });
+      return { message: 'Manager deactivated successfully', id };
     }
 
     await this.prisma.$transaction([
@@ -243,6 +282,10 @@ export class ManagersService {
 
     if (manager.isActive) {
       throw new ConflictException('Manager is already active');
+    }
+    if (actor.access) {
+      await this.people.reactivate(actor, id);
+      return { message: 'Manager reactivated successfully', id };
     }
 
     await this.prisma.$transaction([

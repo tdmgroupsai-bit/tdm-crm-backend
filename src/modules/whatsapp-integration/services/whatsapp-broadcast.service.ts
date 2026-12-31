@@ -10,6 +10,7 @@ import {
 import { PrismaService } from '../../../prisma/prisma.service';
 import { EncryptionService } from '../../../common/crypto/encryption.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import { isOrgWide, teamUserIds } from '../../../common/access/access.util';
 import { MetaApiError, MetaWhatsAppClientService } from './meta-whatsapp-client.service';
 import { FollowUpLeadsService } from './follow-up-leads.service';
 import { WhatsAppBroadcastSenderService } from './whatsapp-broadcast-sender.service';
@@ -375,9 +376,16 @@ export class WhatsAppBroadcastService {
     return integration;
   }
 
-  /** Admins see every follow-up in the org, Managers their own and their team's, everyone else their own. */
+  /**
+   * The MD / a system admin see every follow-up in the org; everyone else the
+   * ones sent by themselves or anyone below them in the reporting tree.
+   */
   private visibleBroadcasts(actor: AuthenticatedUser): Prisma.WhatsAppBroadcastWhereInput {
     const base = { organizationId: actor.organizationId };
+    if (actor.access) {
+      return isOrgWide(actor) ? base : { ...base, createdById: { in: teamUserIds(actor) } };
+    }
+    // Actors without an access profile (jobs, tests): the old role rule.
     if (PRIVILEGED.includes(actor.role)) return base;
     if (actor.role === UserRole.MANAGER) {
       return { ...base, OR: [{ createdById: actor.userId }, { createdBy: { managerId: actor.userId } }] };

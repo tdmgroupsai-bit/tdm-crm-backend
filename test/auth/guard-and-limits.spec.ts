@@ -8,10 +8,28 @@ import { JwtAuthGuard } from '../../src/common/guards/jwt-auth.guard';
 import { LoginRateLimiter } from '../../src/common/auth/login-rate-limiter.service';
 import { currentRequestContext, requestContextMiddleware } from '../../src/common/auth/request-context';
 import { SESSION_ONLY_KEY } from '../../src/common/auth/session-only.decorator';
+import { REQUIRED_PERMISSIONS_KEY } from '../../src/common/access/require-permission.decorator';
 import { redactSecrets } from '../../src/common/auth/token-redaction.interceptor';
 import { EncryptionService } from '../../src/common/crypto/encryption.service';
 import { AuthService } from '../../src/modules/user-integration/SuperAdmin/services/auth.service';
 import { AGENT, setup } from './fakes';
+
+// Stands in for AccessService: every user loads as an active SE (no permissions).
+const fakeAccess = (overrides: Record<string, unknown> = {}) =>
+  ({
+    load: async () => ({
+      role: UserRole.AGENT,
+      organizationId: 'org-1',
+      isActive: true,
+      isDeleted: false,
+      profile: {
+        designationId: 'd-se', designationCode: 'SE', designationName: 'Sales Executive', level: 8,
+        permissions: [], isSystemAdmin: false, orgWide: false, managerId: null, regionId: null, segmentId: null,
+        teamUserIds: [AGENT.userId],
+      },
+      ...overrides,
+    }),
+  }) as any;
 
 const config = (values: Record<string, unknown> = {}) => ({ get: (key: string, fallback?: unknown) => values[key] ?? fallback }) as any;
 
@@ -30,7 +48,7 @@ describe('JwtAuthGuard with personal access tokens', () => {
   it('signs the request in as the token’s user and notes "via" for the request', async () => {
     const { service } = setup();
     const { token, id } = await service.create(AGENT, 'Claude');
-    const guard = new JwtAuthGuard(service, new Reflector());
+    const guard = new JwtAuthGuard(service, new Reflector(), fakeAccess());
     const { request, ctx } = context(`Bearer ${token}`);
 
     await new Promise<void>((resolve, reject) =>
@@ -49,10 +67,26 @@ describe('JwtAuthGuard with personal access tokens', () => {
   it('refuses a bad token and @SessionOnly routes', async () => {
     const { service } = setup();
     const { token } = await service.create(AGENT, 'Claude');
-    const guard = new JwtAuthGuard(service, new Reflector());
+    const guard = new JwtAuthGuard(service, new Reflector(), fakeAccess());
 
     await assert.rejects(guard.canActivate(context('Bearer tdm_pat_nope').ctx), UnauthorizedException);
     await assert.rejects(guard.canActivate(context(`Bearer ${token}`, true).ctx), ForbiddenException);
+  });
+
+  it('attaches the access profile, and refuses deactivated accounts and missing permissions', async () => {
+    const { service } = setup();
+    const { token } = await service.create(AGENT, 'Claude');
+
+    const ok = context(`Bearer ${token}`);
+    await new JwtAuthGuard(service, new Reflector(), fakeAccess()).canActivate(ok.ctx);
+    assert.equal(ok.request.user.access.designationCode, 'SE');
+
+    const inactive = new JwtAuthGuard(service, new Reflector(), fakeAccess({ isActive: false }));
+    await assert.rejects(inactive.canActivate(context(`Bearer ${token}`).ctx), UnauthorizedException);
+
+    const needsExport = context(`Bearer ${token}`);
+    Reflect.defineMetadata(REQUIRED_PERMISSIONS_KEY, ['leads.export'], needsExport.ctx.getHandler());
+    await assert.rejects(new JwtAuthGuard(service, new Reflector(), fakeAccess()).canActivate(needsExport.ctx), ForbiddenException);
   });
 });
 

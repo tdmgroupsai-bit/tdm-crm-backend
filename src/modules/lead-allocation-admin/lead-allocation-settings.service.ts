@@ -4,8 +4,8 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { UserRole } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { LEAD_RECEIVER_WHERE } from '../lead-ingestion/utils/lead-team.util';
 import { UpdateLeadAllocationSettingsDto } from './dto/update-lead-allocation-settings.dto';
 import { UpdateAutoAllocationDto } from './dto/update-auto-allocation.dto';
 import { AssignProjectPresalesDto } from './dto/assign-project-presales.dto';
@@ -128,21 +128,14 @@ export class LeadAllocationSettingsService {
       throw new NotFoundException('Project not found');
     }
 
+    // Anyone who receives leads (by designation, or a legacy Presales/Agent/Manager).
     const presales = await this.prisma.user.findFirst({
-      where: {
-        id: dto.presalesId,
-        organizationId,
-        role: UserRole.PRESALES,
-        isActive: true,
-        isDeleted: false,
-      },
+      where: { AND: [LEAD_RECEIVER_WHERE, { id: dto.presalesId, organizationId }] },
       select: { id: true, firstName: true, lastName: true, email: true },
     });
 
     if (!presales) {
-      throw new ForbiddenException(
-        'User is not an active PRESALES user in this organization',
-      );
+      throw new ForbiddenException('That person is not an active member of this organization who receives leads');
     }
 
     const existing = await this.prisma.projectPresales.findUnique({
@@ -151,7 +144,7 @@ export class LeadAllocationSettingsService {
     });
 
     if (existing) {
-      throw new ConflictException('PRESALES user is already assigned to this project');
+      throw new ConflictException('That person is already on this project’s team');
     }
 
     return this.prisma.projectPresales.create({
@@ -177,12 +170,7 @@ export class LeadAllocationSettingsService {
     return this.prisma.projectPresales.findMany({
       where: {
         projectId,
-        presales: {
-          organizationId,
-          role: UserRole.PRESALES,
-          isActive: true,
-          isDeleted: false,
-        },
+        presales: { AND: [LEAD_RECEIVER_WHERE, { organizationId }] },
       },
       orderBy: { assignedAt: 'asc' },
       include: {
@@ -212,11 +200,11 @@ export class LeadAllocationSettingsService {
     });
 
     if (!assignment) {
-      throw new NotFoundException('PRESALES user is not assigned to this project');
+      throw new NotFoundException('That person is not on this project’s team');
     }
 
     await this.prisma.projectPresales.delete({ where: { id: assignment.id } });
 
-    return { success: true, message: 'PRESALES user removed from project' };
+    return { success: true, message: 'Removed from the project’s team' };
   }
 }

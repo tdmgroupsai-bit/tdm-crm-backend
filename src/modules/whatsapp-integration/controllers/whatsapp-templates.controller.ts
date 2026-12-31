@@ -1,19 +1,18 @@
 import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Post, Put, UseGuards } from '@nestjs/common';
-import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
-import { RolesGuard } from '../../../common/guards/roles.guard';
-import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/access/require-permission.decorator';
 import { AuthenticatedUser, CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { WhatsAppTemplatesService } from '../services/whatsapp-templates.service';
 import { WhatsAppTemplateDraftDto } from '../dto/whatsapp-templates.dto';
 
 /**
- * Follow-ups → Templates: Admins write WhatsApp message templates, submit
+ * Follow-ups → Templates: people with `settings.manage` (MD, Directors,
+ * system admins) write WhatsApp message templates, submit
  * them to Meta for approval and watch their status. Templates speak for the
- * whole company, so only Admins manage them.
+ * whole company, so only they manage them.
  */
-@UseGuards(JwtAuthGuard, RolesGuard)
-@Roles(UserRole.ADMIN)
+@UseGuards(JwtAuthGuard)
+@RequirePermission('settings.manage')
 @Controller('follow-ups/manage-templates')
 export class WhatsAppTemplatesController {
   constructor(private readonly templates: WhatsAppTemplatesService) {}

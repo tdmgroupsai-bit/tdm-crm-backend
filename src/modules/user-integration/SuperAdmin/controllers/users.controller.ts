@@ -1,9 +1,8 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
-import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../../common/guards/roles.guard';
-import { Roles } from '../../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../../common/access/require-permission.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
 import { UsersService } from '../services/users.service';
 import { CreateUserDto } from '../dto/create-user.dto';
@@ -17,49 +16,52 @@ export class UsersController {
   constructor(private readonly usersService: UsersService) {}
 
   @Post()
-  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.MANAGER)
-  @ApiOperation({ summary: 'Create a subordinate user account according to the role hierarchy' })
+  @RequirePermission('users.manage')
+  @ApiOperation({
+    summary:
+      'Legacy: add a person by role (MANAGER → SSH, AGENT/PRESALES/POSTSALES → SE) under managerId or the caller — prefer POST /people',
+  })
   create(@CurrentUser() actor: AuthenticatedUser, @Body() dto: CreateUserDto) {
     return this.usersService.createUser(actor, dto);
   }
 
   @Get()
-  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.MANAGER)
-  @ApiOperation({ summary: 'List users scoped to the caller organization (and team, for Managers)' })
-  @ApiQuery({ name: 'deleted', required: false, description: '"true" lists deleted (archived) accounts instead — Admins only' })
+  @RequirePermission('users.manage', 'team.view')
+  @ApiOperation({ summary: "List everyone below the caller (the whole org for the MD / a system admin)" })
+  @ApiQuery({ name: 'deleted', required: false, description: '"true" lists deleted (archived) accounts instead — MD / system admin only' })
   findAll(@CurrentUser() actor: AuthenticatedUser, @Query('deleted') deleted?: string) {
     return this.usersService.findAll(actor, deleted === 'true');
   }
 
   @Get(':id')
-  @ApiOperation({ summary: 'Fetch a single user, enforcing organization/team scoping' })
+  @ApiOperation({ summary: 'Fetch a single user: yourself, your manager, or someone in your team' })
   findOne(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
     return this.usersService.findOne(actor, id);
   }
 
   @Patch(':id/deactivate')
-  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
-  @ApiOperation({ summary: 'Deactivate a user account' })
+  @RequirePermission('users.move')
+  @ApiOperation({ summary: 'Deactivate someone in your team — open leads round-robin across their manager\'s team' })
   deactivate(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
     return this.usersService.deactivate(actor, id);
   }
 
   @Patch(':id/reactivate')
-  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @RequirePermission('users.move')
   @ApiOperation({ summary: 'Reactivate a deactivated user account' })
   reactivate(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
     return this.usersService.reactivate(actor, id);
   }
 
   @Get(':id/deletion-impact')
-  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @RequirePermission('users.move')
   @ApiOperation({ summary: 'What deleting this user would hand over (open leads, tasks, team) and who can take it' })
   deletionImpact(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
     return this.usersService.getDeletionImpact(actor, id);
   }
 
   @Delete(':id')
-  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
+  @RequirePermission('users.move')
   @ApiOperation({
     summary: 'Delete a user — hands over their open work, archives the account and frees the email for re-use',
   })

@@ -7,6 +7,7 @@ import { formatBusinessDateTime } from '../../../common/utils/business-date.util
 import { uploadedFileName } from '../../../common/utils/upload.util';
 import { CreateSiteVisitDto } from '../dto/create-site-visit.dto';
 import { canChangeLeadStatus } from './leads.service';
+import { CLEARED_CONVERSION } from '../utils/lead-conversion.util';
 import { SiteVisitPhotoStorageService } from './site-visit-photo-storage.service';
 import { LeadAutoTasksService } from './lead-auto-tasks.service';
 
@@ -54,7 +55,7 @@ export class LeadSiteVisitsService {
 
     const lead = await this.prisma.lead.findFirst({
       where: { id: leadId, organizationId: actor.organizationId },
-      include: { assignedTo: { select: { managerId: true } } },
+      include: { assignedTo: { select: { managerId: true } }, collaborators: { select: { userId: true } } },
     });
     if (!lead) {
       throw new NotFoundException('Lead not found');
@@ -110,8 +111,9 @@ export class LeadSiteVisitsService {
             progressStageNote: null,
             siteVisitDate: visitedAt,
             visitStatus: VisitStatus.DONE,
-            // As in a status change: leaving Converted takes the sale out of its month.
-            ...(isSameStatus ? {} : { convertedAt: null }),
+            // As in a status change: leaving Converted takes the sale out of
+            // its month and off everyone's credit.
+            ...(isSameStatus ? {} : CLEARED_CONVERSION),
           },
         });
 

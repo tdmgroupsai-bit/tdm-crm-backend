@@ -17,6 +17,9 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuthenticatedUser } from '../decorators/current-user.decorator';
+import { hasPermission, isBelowActor, isOrgWide, teamUserIds } from '../access/access.util';
+import { HierarchyService } from '../access/hierarchy.service';
+import { AccessService } from '../access/access.service';
 
 /**
  * Appended to a deleted user's email (and employee code) so the original
@@ -34,8 +37,10 @@ export function stripDeletedMarker(value: string): string {
 const SALES_ROLES: UserRole[] = [UserRole.PRESALES, UserRole.POSTSALES, UserRole.AGENT];
 const OPEN_LEAD_STATUSES: LeadStatus[] = [LeadStatus.NEW, LeadStatus.ASSIGNED, LeadStatus.IN_PROGRESS];
 
-// Which roles each role may delete. Managers are further limited to their own
-// direct reports (see getDeletableUser).
+// Legacy rule, for actors without an access profile (jobs, tests): which roles
+// each role may delete. Managers are further limited to their own direct
+// reports (see getDeletableUser). Signed-in people go by designation instead:
+// `users.move` and the person strictly below them in the reporting tree.
 const DELETABLE_ROLES: Record<UserRole, UserRole[]> = {
   SUPER_ADMIN: [UserRole.ADMIN, UserRole.MANAGER, ...SALES_ROLES],
   ADMIN: [UserRole.MANAGER, ...SALES_ROLES],
@@ -87,9 +92,19 @@ export interface DeletionOptions {
 export class UserDeletionService {
   private readonly logger = new Logger(UserDeletionService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly hierarchy: HierarchyService,
+    private readonly access: AccessService,
+  ) {}
 
-  /** Loads a deletable user, enforcing org scoping and the role hierarchy. */
+  /**
+   * Loads a deletable user, enforcing org scoping and the hierarchy: needs
+   * `users.move`, and the person must be strictly below the actor in the
+   * reporting tree (the MD / a system admin may delete anyone but
+   * themself). Only a system admin (or the Super Admin) can delete another
+   * system admin.
+   */
   async getDeletableUser(actor: AuthenticatedUser, id: string): Promise<User> {
     const target = await this.prisma.user.findUnique({ where: { id } });
 
@@ -98,6 +113,21 @@ export class UserDeletionService {
     }
     if (target.id === actor.userId) {
       throw new ForbiddenException('You cannot delete your own account');
+    }
+    if (actor.access) {
+      if (!hasPermission(actor, 'users.move')) {
+        throw new ForbiddenException('Your designation does not allow you to delete people');
+      }
+      if (target.role === UserRole.SUPER_ADMIN) {
+        throw new ForbiddenException('A Super Admin account cannot be deleted here');
+      }
+      if (target.isSystemAdmin && !actor.access.isSystemAdmin && actor.role !== UserRole.SUPER_ADMIN) {
+        throw new ForbiddenException('Only a system admin can delete another system admin');
+      }
+      if (!isOrgWide(actor) && !isBelowActor(actor, target.id)) {
+        throw new NotFoundException('Team member not found in your team');
+      }
+      return target;
     }
     if (!DELETABLE_ROLES[actor.role].includes(target.role)) {
       throw new ForbiddenException(`A ${actor.role} cannot delete an account with role ${target.role}`);
@@ -283,6 +313,9 @@ export class UserDeletionService {
         },
       });
 
+      // --- The reporting tree changed (the account left it, its team moved)
+      await this.hierarchy.rebuild(target.organizationId, tx);
+
       // --- Tell the people who picked up the work ------------------------
       if (workOwner) {
         await tx.notification.create({
@@ -307,6 +340,7 @@ export class UserDeletionService {
         });
       }
     }, { timeout: 30_000 });
+    this.access.invalidateOrganization(target.organizationId);
 
     this.logger.warn(
       `User ${id} (${target.email}, role ${target.role}) deleted by ${actor.userId}.` +
@@ -323,14 +357,17 @@ export class UserDeletionService {
   }
 
   /**
-   * Active users who can take over the target's open leads and tasks. A
-   * Manager can only hand work to their own team (or keep it themselves);
-   * Admins can pick any active manager or sales person in the org. Hot
-   * platform leads are handed over like any other lead.
+   * Active users who can take over the target's open leads and tasks: the
+   * actor or anyone in their team (anyone in the sales hierarchy for the MD /
+   * a system admin). Hot platform leads are handed over like any other lead.
    */
   private async findWorkCandidates(actor: AuthenticatedUser, target: User, onlyId?: string): Promise<Candidate[]> {
-    const eligible: Prisma.UserWhereInput =
-      actor.role === UserRole.MANAGER
+    const eligible: Prisma.UserWhereInput = actor.access
+      ? isOrgWide(actor)
+        ? { role: { not: UserRole.SUPER_ADMIN }, designationId: { not: null } }
+        : { id: { in: teamUserIds(actor) } }
+      : // Legacy rule: a Manager keeps it or gives it to their direct reports; Admins pick anyone selling.
+        actor.role === UserRole.MANAGER
         ? { OR: [{ id: actor.userId }, { managerId: actor.userId, role: { in: SALES_ROLES } }] }
         : { role: { in: [UserRole.MANAGER, ...SALES_ROLES] } };
 
@@ -346,15 +383,50 @@ export class UserDeletionService {
     });
   }
 
-  /** Active managers (other than the target) who can take over the target's team. */
-  private findManagerCandidates(actor: AuthenticatedUser, target: User, onlyId?: string): Promise<Candidate[]> {
+  /**
+   * Active people who can take over the target's team: the actor or someone
+   * in their team (anyone for the MD / a system admin), outside the target's
+   * own subtree (that would loop the tree) and senior to every one of the
+   * target's direct reports.
+   */
+  private async findManagerCandidates(actor: AuthenticatedUser, target: User, onlyId?: string): Promise<Candidate[]> {
+    if (!actor.access) {
+      // Legacy rule: any other active Manager in the org.
+      return this.prisma.user.findMany({
+        where: {
+          organizationId: actor.organizationId,
+          role: UserRole.MANAGER,
+          isActive: true,
+          isDeleted: false,
+          AND: [{ id: { not: target.id } }, ...(onlyId ? [{ id: onlyId }] : [])],
+        },
+        select: candidateSelect,
+        orderBy: { firstName: 'asc' },
+      });
+    }
+
+    const [targetSubtree, reports] = await Promise.all([
+      this.hierarchy.subtreeIds(target.id),
+      this.prisma.user.findMany({
+        where: { managerId: target.id, isDeleted: false },
+        select: { designation: { select: { level: true } } },
+      }),
+    ]);
+    const reportLevels = reports.map((r) => r.designation?.level).filter((l): l is number => typeof l === 'number');
+    const mostSeniorReport = reportLevels.length ? Math.min(...reportLevels) : null;
+
     return this.prisma.user.findMany({
       where: {
         organizationId: actor.organizationId,
-        role: UserRole.MANAGER,
         isActive: true,
         isDeleted: false,
-        AND: [{ id: { not: target.id } }, ...(onlyId ? [{ id: onlyId }] : [])],
+        role: { not: UserRole.SUPER_ADMIN },
+        AND: [
+          isOrgWide(actor) ? { designationId: { not: null } } : { id: { in: teamUserIds(actor) } },
+          { id: { notIn: [target.id, ...targetSubtree] } },
+          ...(mostSeniorReport !== null ? [{ designation: { level: { lt: mostSeniorReport } } }] : []),
+          ...(onlyId ? [{ id: onlyId }] : []),
+        ],
       },
       select: candidateSelect,
       orderBy: { firstName: 'asc' },

@@ -21,7 +21,13 @@ const person = (id: string, role: string, managerId: string | null = null, extra
   ...extra,
 });
 
-// Two teams of different sizes, a manager with no team, and people who must never be picked.
+const designated = (code: string, receivesLeads: boolean): Row => ({
+  designationId: `d-${code}`,
+  designation: { code, receivesLeads },
+});
+
+// Two legacy teams of different sizes, a manager with no team, a designated
+// SSH (doesn't receive leads) with an SE below, and people who must never be picked.
 const USERS: Row[] = [
   person('m-a', 'MANAGER'),
   person('m-b', 'MANAGER'),
@@ -33,18 +39,37 @@ const USERS: Row[] = [
   person('a3', 'PRESALES', 'm-a'),
   person('b1', 'PRESALES', 'm-b'),
   person('b-agent', 'AGENT', 'm-b'),
+  person('ssh', 'MANAGER', null, designated('SSH', false)),
+  person('se', 'AGENT', 'ssh', designated('SE', true)),
   person('admin', 'ADMIN'),
 ];
 
-function matches(row: Row, where: Row): boolean {
+/** Evaluates the Prisma filters the services build against a row (relations as nested rows). */
+function matches(row: Row | null | undefined, where: Row): boolean {
   return Object.entries(where).every(([key, expected]) => {
     if (key === 'OR') return (expected as Row[]).some((clause) => matches(row, clause));
+    if (key === 'AND') return (expected as Row[]).every((clause) => matches(row, clause));
+    const value = row?.[key] ?? null;
     if (expected && typeof expected === 'object') {
-      if ('in' in expected) return expected.in.includes(row[key]);
-      if ('not' in expected) return row[key] !== expected.not;
+      if ('in' in expected) return expected.in.includes(value);
+      if ('notIn' in expected) return !expected.notIn.includes(value);
+      if ('not' in expected) return value !== expected.not;
+      return value !== null && matches(value, expected);
     }
-    return row[key] === expected;
+    return value === expected;
   });
+}
+
+/** The reporting tree's closure rows (depth 0 is the person themself), from managerId. */
+function hierarchyRows(): Row[] {
+  const rows: Row[] = [];
+  for (const u of USERS) {
+    let depth = 0;
+    for (let at: Row | undefined = u; at; at = USERS.find((m) => m.id === at!.managerId), depth++) {
+      rows.push({ ancestorId: at.id, descendantId: u.id, depth });
+    }
+  }
+  return rows;
 }
 
 /** Just enough of PrismaService for splitting an upload, checking the picked managers and notifying. */
@@ -65,6 +90,9 @@ class FakePrisma {
           return { ...u, manager: manager ? { firstName: manager.firstName, lastName: manager.lastName } : null };
         }),
   };
+  userHierarchy = {
+    findMany: async ({ where }: { where: Row }) => hierarchyRows().filter((r) => matches(r, where)),
+  };
   attendance = {
     findMany: async ({ where }: { where: Row }) =>
       this.absent.filter((id) => where.userId.in.includes(id)).map((userId) => ({ userId })),
@@ -84,8 +112,8 @@ class FakePrisma {
 }
 
 /** Who got how many of `leads` uploaded leads. */
-async function share(leads: number, managers?: UploadManagerPick, prisma = new FakePrisma()) {
-  const splitter = await new LeadAllocationService(prisma as never).createTeamSplitter('org-1', managers);
+async function share(leads: number, managers?: UploadManagerPick, prisma = new FakePrisma(), withinUserId?: string) {
+  const splitter = await new LeadAllocationService(prisma as never).createTeamSplitter('org-1', managers, withinUserId);
   const tally: Record<string, number> = {};
   for (let i = 0; i < leads; i++) {
     const assignee = splitter.next();
@@ -96,27 +124,46 @@ async function share(leads: number, managers?: UploadManagerPick, prisma = new F
 }
 
 describe('sharing an uploaded sheet', () => {
-  it("goes to every manager's presales team when no managers are picked — never to the managers", async () => {
-    assert.deepEqual(await share(12), { a1: 2, a2: 2, a3: 2, b1: 6 });
+  it('goes to everyone who receives leads, one after another, when no managers are picked', async () => {
+    // Legacy Presales, Agents and Managers count; the SSH (designation doesn't receive leads) and the Admin don't.
+    assert.deepEqual(await share(18), {
+      a1: 2,
+      a2: 2,
+      a3: 2,
+      b1: 2,
+      'b-agent': 2,
+      'm-a': 2,
+      'm-b': 2,
+      'm-c': 2,
+      se: 2,
+    });
+  });
+
+  it("keeps the sheet inside the uploader's team when they aren't org-wide", async () => {
+    assert.deepEqual(await share(8, undefined, new FakePrisma(), 'm-a'), { 'm-a': 2, a1: 2, a2: 2, a3: 2 });
+    assert.deepEqual(await share(3, undefined, new FakePrisma(), 'ssh'), { se: 3 });
   });
 
   it('gives each picked manager an equal share and nobody else anything, when kept to the managers', async () => {
     assert.deepEqual(await share(9, { ids: ['m-a', 'm-b', 'm-c'], withTeams: false }), { 'm-a': 3, 'm-b': 3, 'm-c': 3 });
   });
 
-  it("spreads each picked manager's equal share across the manager and their presales", async () => {
+  it("spreads each picked manager's equal share across the people in their team who receive leads", async () => {
     assert.deepEqual(await share(24, { ids: ['m-a', 'm-b'], withTeams: true }), {
       'm-a': 3,
       a1: 3,
       a2: 3,
       a3: 3,
-      'm-b': 6,
-      b1: 6,
+      'm-b': 4,
+      b1: 4,
+      'b-agent': 4,
     });
+    // A picked SSH doesn't receive leads: their team below takes the share.
+    assert.deepEqual(await share(4, { ids: ['ssh'], withTeams: true }), { se: 4 });
   });
 
   it('leaves a picked manager with no team to take their whole share themselves', async () => {
-    assert.deepEqual(await share(8, { ids: ['m-b', 'm-c'], withTeams: true }), { 'm-b': 2, b1: 2, 'm-c': 4 });
+    assert.deepEqual(await share(12, { ids: ['m-b', 'm-c'], withTeams: true }), { 'm-b': 2, b1: 2, 'b-agent': 2, 'm-c': 6 });
   });
 
   it('skips whoever is absent today — the rest of their team still takes its share', async () => {
@@ -126,8 +173,9 @@ describe('sharing an uploaded sheet', () => {
       a1: 2,
       a2: 2,
       a3: 2,
-      'm-b': 3,
-      b1: 3,
+      'm-b': 2,
+      b1: 2,
+      'b-agent': 2,
     });
   });
 

@@ -10,10 +10,8 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../../common/guards/jwt-auth.guard';
-import { RolesGuard } from '../../../../common/guards/roles.guard';
-import { Roles } from '../../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../../common/access/require-permission.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
 import { ManagerService } from '../services/manager.service';
 import { CreateTeamMemberDto } from '../dto/create-team-member.dto';
@@ -23,27 +21,29 @@ import { AssignToProjectDto } from '../dto/assign-to-project.dto';
 import { AssignLeadToTeamMemberDto } from '../dto/assign-lead-to-team-member.dto';
 import { DeleteUserDto } from '../../SuperAdmin/dto/delete-user.dto';
 
-// Managers create/manage their own AGENT, PRESALES, and POSTSALES team
-// members. ADMIN/SUPER_ADMIN can also hit these endpoints (e.g. support,
-// org setup) — the service layer still scopes queries/mutations to the
-// acting user's own managerId relationship for MANAGER-role actors.
+// Legacy team screen — prefer /people. Seniors with `team.view` (MD,
+// Director … RM) manage the sales executives below them at any depth;
+// adding needs `users.manage`, deleting `users.move`. The service scopes
+// everything to the caller's subtree (the whole org for the MD / a system
+// admin).
 @ApiTags('manager')
-@UseGuards(JwtAuthGuard, RolesGuard)
-@Roles(UserRole.MANAGER, UserRole.ADMIN, UserRole.SUPER_ADMIN)
+@UseGuards(JwtAuthGuard)
+@RequirePermission('team.view')
 @Controller('manager')
 export class ManagerController {
   constructor(private readonly managerService: ManagerService) {}
 
   @Post('team-members')
+  @RequirePermission('users.manage')
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: 'Create a new AGENT/PRESALES/POSTSALES user under the acting manager' })
+  @ApiOperation({ summary: 'Add a sales executive (SE) under managerId (someone in your team) or yourself' })
   create(@CurrentUser() actor: AuthenticatedUser, @Body() dto: CreateTeamMemberDto) {
     return this.managerService.createTeamMember(actor, dto);
   }
 
   @Get('team-members')
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: "List the manager's team, filterable by role/status/project" })
+  @ApiOperation({ summary: 'List the sales executives below you, filterable by role/status/project' })
   findAll(@CurrentUser() actor: AuthenticatedUser, @Query() query: TeamMemberQueryDto) {
     return this.managerService.findTeamMembers(actor, query);
   }
@@ -74,6 +74,7 @@ export class ManagerController {
   }
 
   @Get('team-members/:id/deletion-impact')
+  @RequirePermission('users.move')
   @ApiBearerAuth('access-token')
   @ApiOperation({ summary: 'What deleting a team member would hand over (open leads, tasks) and who can take it' })
   deletionImpact(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
@@ -81,6 +82,7 @@ export class ManagerController {
   }
 
   @Delete('team-members/:id')
+  @RequirePermission('users.move')
   @ApiBearerAuth('access-token')
   @ApiOperation({ summary: 'Delete a team member — their open leads and tasks go to the chosen teammate' })
   remove(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: DeleteUserDto) {

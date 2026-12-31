@@ -2,7 +2,8 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import { NotificationType, Task, TaskPriority, TaskStatus, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
-import { managerLeadScope } from '../../../common/utils/lead-scope.util';
+import { leadVisibilityWhere } from '../../../common/utils/lead-scope.util';
+import { isBelowActor, isOrgWide } from '../../../common/access/access.util';
 import { formatBusinessDateTime } from '../../../common/utils/business-date.util';
 import { TaskEmailService } from '../../notifications/services/task-email.service';
 import { CreateTaskDto } from '../dto/create-task.dto';
@@ -112,11 +113,11 @@ export class TasksService {
     const isOwner = existing.userId === actor.userId;
     const canManage = this.canManageTask(actor, existing);
 
-    // Only the person who delegated the task (or an Admin/the owner's Manager)
+    // Only the person who delegated the task (or the MD / a senior of the owner)
     // may reassign it or change its priority — the assignee themself
     // shouldn't be able to hand their own task off or re-rank its urgency.
     if ((dto.assignedToId || dto.priority) && !canManage) {
-      throw new ForbiddenException('Only the task creator, an Admin, or your Manager can reassign or reprioritize this task');
+      throw new ForbiddenException('Only the task creator or a senior of the assignee can reassign or reprioritize this task');
     }
     if (!isOwner && !canManage) {
       throw new ForbiddenException('You do not have permission to edit this task');
@@ -187,19 +188,23 @@ export class TasksService {
   /**
    * Resolves who a task should be assigned to and authorizes the actor to do
    * so. With no `assignedToId`, the actor assigns to themself (always
-   * allowed). Assigning to someone else requires the actor to be a Manager
-   * (target must be one of their own direct reports) or an Admin/Super Admin
-   * (any active user in the organization) — mirrors UsersService.findAll's
-   * team-scoping rule.
+   * allowed). Anyone else must be below the actor in the reporting tree, at
+   * any depth; the MD / a system admin can assign to any active user in the
+   * organization.
    */
   private async resolveAssignee(actor: AuthenticatedUser, assignedToId?: string): Promise<string> {
     if (!assignedToId || assignedToId === actor.userId) {
       return actor.userId;
     }
 
-    const isPrivileged = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
-    if (!isPrivileged && actor.role !== UserRole.MANAGER) {
-      throw new ForbiddenException('You do not have permission to assign tasks to other users');
+    if (!actor.access) {
+      // Actors without an access profile (jobs, tests): the old role rule.
+      const isPrivileged = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
+      if (!isPrivileged && actor.role !== UserRole.MANAGER) {
+        throw new ForbiddenException('You do not have permission to assign tasks to other users');
+      }
+    } else if (!isOrgWide(actor) && !isBelowActor(actor, assignedToId)) {
+      throw new ForbiddenException('You can only assign tasks to people in your team');
     }
 
     const target = await this.prisma.user.findFirst({
@@ -216,15 +221,17 @@ export class TasksService {
       throw new BadRequestException('assignedToId does not reference an active user in your organization');
     }
 
-    if (actor.role === UserRole.MANAGER && target.managerId !== actor.userId) {
+    if (!actor.access && actor.role === UserRole.MANAGER && target.managerId !== actor.userId) {
       throw new ForbiddenException('Managers may only assign tasks to their own direct reports');
     }
 
     return target.id;
   }
 
+  /** The creator, the MD / a system admin, or a senior of the assignee (anywhere above them). */
   private canManageTask(actor: AuthenticatedUser, task: Task & { user?: { managerId?: string | null } }): boolean {
     if (task.createdById === actor.userId) return true;
+    if (actor.access) return isOrgWide(actor) || isBelowActor(actor, task.userId);
     if (([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role)) return true;
     if (actor.role === UserRole.MANAGER && task.user?.managerId === actor.userId) return true;
     return false;
@@ -269,8 +276,8 @@ export class TasksService {
       where: {
         id: leadId,
         organizationId: actor.organizationId,
-        // A Manager can only link their own or their team's leads.
-        ...(actor.role === UserRole.MANAGER ? managerLeadScope(actor.userId) : {}),
+        // Only a lead the actor can see: their team's (any depth) or one they collaborate on.
+        ...(actor.access || actor.role === UserRole.MANAGER ? leadVisibilityWhere(actor) : {}),
       },
     });
     if (!lead) {
@@ -280,7 +287,7 @@ export class TasksService {
 
   /**
    * Fetches a task, enforcing view access: the assignee, whoever created it,
-   * an Admin/Super Admin in the same org, or the assignee's Manager.
+   * the MD / a system admin, or anyone above the assignee.
    */
   private async getAccessibleTask(actor: AuthenticatedUser, id: string) {
     const task = await this.prisma.task.findUnique({

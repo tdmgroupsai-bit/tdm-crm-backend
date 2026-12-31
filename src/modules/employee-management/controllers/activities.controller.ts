@@ -1,9 +1,8 @@
 import { Body, Controller, Get, Param, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
-import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
-import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/access/require-permission.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { ActivitiesService } from '../services/activities.service';
 import { LogActivityDto } from '../dto/log-activity.dto';
@@ -30,17 +29,17 @@ export class ActivitiesController {
   }
 
   @Get('team')
-  @Roles(UserRole.MANAGER)
+  @RequirePermission('reports.view')
   @ApiQuery({ name: 'date', required: false, example: '2026-09-16' })
-  @ApiOperation({ summary: "Manager's rollup of their team's activity for a single day (defaults to today)" })
+  @ApiOperation({ summary: "Rollup of the caller's whole team's activity (everyone below them) for a single day (defaults to today)" })
   getTeam(@CurrentUser() actor: AuthenticatedUser, @Query('date') date?: string) {
     return this.activitiesService.getTeamForDate(actor, date);
   }
 
   @Get('org')
-  @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
+  @RequirePermission('scope.org')
   @ApiQuery({ name: 'date', required: false, example: '2026-09-16' })
-  @ApiOperation({ summary: 'Org-wide activity rollup for a single day (Admin/Super Admin only)' })
+  @ApiOperation({ summary: 'Org-wide activity rollup for a single day (MD / system admin)' })
   getOrg(@CurrentUser() actor: AuthenticatedUser, @Query('date') date?: string) {
     return this.activitiesService.getOrgForDate(actor, date);
   }

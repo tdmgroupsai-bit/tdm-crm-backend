@@ -28,6 +28,12 @@ export class CreateTeamMemberDto {
   @IsIn([UserRole.AGENT, UserRole.PRESALES, UserRole.POSTSALES])
   role!: UserRole;
 
+  // Optional: who they report to — someone in the caller's team. Defaults to
+  // the caller (or the MD, for a system admin without a designation).
+  @IsOptional()
+  @IsUUID()
+  managerId?: string;
+
   // Optional: categorize into project(s) at creation time
   @IsOptional()
   @IsArray()

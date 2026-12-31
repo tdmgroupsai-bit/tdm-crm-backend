@@ -9,7 +9,6 @@ import {
 import {
   Lead,
   LeadActivityType,
-  LeadAllocationPool,
   LeadIntakeChannel,
   LeadProgressStage,
   LeadSource,
@@ -29,51 +28,71 @@ import {
   hasFullLeadAccess,
   leadReadableWhere,
   leadVisibilityWhere,
-  managerLeadScope,
+  teamLeadWhere,
 } from '../../../common/utils/lead-scope.util';
+import { hasPermission, isBelowActor, isOrgWide, teamUserIds } from '../../../common/access/access.util';
+import { TAKEOVER_FROM_CODES } from '../../../common/access/designations';
 import { CreateLeadManualDto } from '../dto/create-lead-manual.dto';
 import { PortalIngestDto } from '../dto/portal-ingest.dto';
 import { UpdateLeadStatusDto } from '../dto/update-lead-status.dto';
 import { UpdateLeadFollowUpDto } from '../dto/update-lead-followup.dto';
 import { UpdateLeadDetailsDto } from '../dto/update-lead-details.dto';
-import { allocationPoolFor, LeadAllocationService, projectTeamActionNeeded } from './lead-allocation.service';
+import { LeadAllocationService, projectTeamActionNeeded } from './lead-allocation.service';
 import { LeadProjectMatcherService } from './lead-project-matcher.service';
 import { alternatePhoneFields, formatLeadNumber, formatSourceLabel, LeadDedupService, normalizePhone } from './lead-dedup.service';
 import { LeadChangeActor, LeadFieldChange, LeadNotificationsService } from './lead-notifications.service';
 import { LeadAutoTasksService } from './lead-auto-tasks.service';
-
-/**
- * Leads someone keyed in by hand or brought in from an Excel sheet — the
- * ones a Manager may edit and delete. Leads from before intake channels were
- * tracked count when their source is MANUAL.
- */
-export function isManuallyAddedLead(lead: Pick<Lead, 'intakeChannel' | 'source'>): boolean {
-  if (lead.intakeChannel === null) return lead.source === LeadSource.MANUAL;
-  return lead.intakeChannel === LeadIntakeChannel.MANUAL || lead.intakeChannel === LeadIntakeChannel.BULK_UPLOAD;
-}
+import { actorTeamUserWhere, isTeamMember } from '../utils/lead-team.util';
+import { CLEARED_CONVERSION, conversionCredit } from '../utils/lead-conversion.util';
 
 /**
  * Who may move a lead through its statuses (and record its site visits):
- * the person it's assigned to, their Manager, or an Admin/Super Admin.
+ * whoever can work on it — its assignee, anyone above them, the org-wide
+ * people and its collaborators (pass the lead's collaborators so they count).
  */
 export function canChangeLeadStatus(
   actor: AuthenticatedUser,
-  lead: Pick<Lead, 'assignedToId'> & { assignedTo: { managerId: string | null } | null },
+  lead: Pick<Lead, 'assignedToId'> & {
+    assignedTo?: { managerId: string | null } | null;
+    collaborators?: { userId: string }[];
+  },
 ): boolean {
-  return (
-    lead.assignedToId === actor.userId ||
-    (actor.role === UserRole.MANAGER && lead.assignedTo?.managerId === actor.userId) ||
-    ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role)
-  );
+  return hasFullLeadAccess(actor, lead);
 }
 
-/** `isManuallyAddedLead` as a query filter. */
-const MANUALLY_ADDED_LEADS: Prisma.LeadWhereInput = {
-  OR: [
-    { intakeChannel: { in: [LeadIntakeChannel.MANUAL, LeadIntakeChannel.BULK_UPLOAD] } },
-    { intakeChannel: null, source: LeadSource.MANUAL },
-  ],
-};
+/**
+ * Whether the lead's holder is in the actor's team (or the actor is
+ * org-wide) — the reach for reassigning and deleting. Unlike
+ * `hasFullLeadAccess`, being a collaborator doesn't count, and nobody but
+ * org-wide people can act on an unassigned lead.
+ */
+function holdsInTeam(
+  actor: AuthenticatedUser,
+  lead: { assignedToId: string | null; assignedTo?: { managerId: string | null } | null },
+): boolean {
+  if (isOrgWide(actor)) return true;
+  if (!lead.assignedToId) return false;
+  return hasFullLeadAccess(actor, { assignedToId: lead.assignedToId, assignedTo: lead.assignedTo });
+}
+
+/**
+ * Whether the actor can ask to take this lead over (an SRM/RM taking a lead
+ * from an SE/SSE below them — see the People module's approvals): it must
+ * still be open and held by someone below them whose designation allows it.
+ */
+function canRequestTakeover(
+  actor: AuthenticatedUser,
+  lead: Pick<Lead, 'status' | 'assignedToId'> & { assignedTo: { designation?: { code: string } | null } | null },
+): boolean {
+  return (
+    hasPermission(actor, 'leads.takeover') &&
+    lead.status !== LeadStatus.CONVERTED &&
+    lead.status !== LeadStatus.LOST &&
+    !!lead.assignedToId &&
+    TAKEOVER_FROM_CODES.includes(lead.assignedTo?.designation?.code ?? '') &&
+    isBelowActor(actor, lead.assignedToId)
+  );
+}
 
 // A hand-picked reassignment revives a NEW or LOST lead into the new owner's
 // active pipeline; any other status (e.g. IN_PROGRESS, CONVERTED) is left as-is.
@@ -88,20 +107,6 @@ function chunked<T>(items: T[], size = BULK_CHUNK_SIZE): T[][] {
   const chunks: T[][] = [];
   for (let i = 0; i < items.length; i += size) chunks.push(items.slice(i, i + size));
   return chunks;
-}
-
-/**
- * Which pool a lost lead is reshuffled within. A hot or WhatsApp lead
- * normally moves between Managers, but one a Manager handed to their team
- * (or a WhatsApp lead from when those went straight to presales) is presales
- * work by then, so it's reshuffled among presales instead.
- */
-function reallocationPool(channel: LeadIntakeChannel | null, holderRole: UserRole | null | undefined): LeadAllocationPool {
-  const pool = allocationPoolFor(channel);
-  if (pool === LeadAllocationPool.MANAGER && holderRole && holderRole !== UserRole.MANAGER) {
-    return LeadAllocationPool.PRESALES;
-  }
-  return pool;
 }
 
 type AssignTarget = { id: string; firstName: string; lastName: string; role: UserRole; managerId: string | null };
@@ -129,6 +134,49 @@ const INTERESTED_PROJECTS = {
 } satisfies Prisma.Lead$interestedProjectsArgs;
 
 type ProjectSummary = { id: string; name: string; location: string | null };
+
+// Who a lead is with, as shown on the lead list and detail page.
+const ASSIGNEE_SUMMARY = {
+  select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true },
+} satisfies Prisma.UserDefaultArgs;
+
+// Just enough of a lead's collaborators to tell whether the actor is one.
+const COLLABORATOR_IDS = { select: { userId: true } } satisfies Prisma.Lead$collaboratorsArgs;
+
+// A lead's collaborators as the detail page and the collaborator endpoints show them, first added first.
+const LEAD_COLLABORATORS = {
+  select: {
+    userId: true,
+    note: true,
+    createdAt: true,
+    user: { select: { firstName: true, lastName: true, designation: { select: { name: true } } } },
+    addedBy: { select: { id: true, firstName: true, lastName: true } },
+  },
+  orderBy: { createdAt: 'asc' },
+} satisfies Prisma.Lead$collaboratorsArgs;
+
+type LeadCollaboratorRow = Prisma.LeadCollaboratorGetPayload<typeof LEAD_COLLABORATORS>;
+
+/** Someone working on a lead alongside its assignee — they get no credit for it. */
+export interface LeadCollaboratorView {
+  userId: string;
+  name: string;
+  designationName: string | null;
+  note: string | null;
+  addedBy: { id: string; name: string };
+  createdAt: Date;
+}
+
+function toCollaboratorView(c: LeadCollaboratorRow): LeadCollaboratorView {
+  return {
+    userId: c.userId,
+    name: `${c.user.firstName} ${c.user.lastName}`,
+    designationName: c.user.designation?.name ?? null,
+    note: c.note,
+    addedBy: { id: c.addedBy.id, name: `${c.addedBy.firstName} ${c.addedBy.lastName}` },
+    createdAt: c.createdAt,
+  };
+}
 
 /** Swaps the join rows for the projects themselves: `interestedProjects: [{ id, name, location }]`. */
 function flattenInterestedProjects<T extends { interestedProjects: { project: ProjectSummary }[] }>(
@@ -188,12 +236,11 @@ export class LeadsService {
     const selfAssigned = assignedToId === actor.userId;
 
     // Anyone may keep a lead they add themselves; handing it to someone
-    // else is for the roles that assign leads.
+    // else needs the reassign permission, and stays inside the actor's team.
     if (assignedToId && !selfAssigned) {
       this.assertCanAssign(actor);
-    }
-
-    if (assignedToId) {
+      await this.findAssignTarget(actor, assignedToId);
+    } else if (assignedToId) {
       const target = await this.prisma.user.findFirst({
         where: { id: assignedToId, organizationId: actor.organizationId },
       });
@@ -282,10 +329,10 @@ export class LeadsService {
       return { lead, deduplicated: true };
     }
 
-    // Portal leads are hot leads, handled by a Manager — tagged and routed
-    // by project the same way as LeadsWebhookService.ingest.
+    // Portal leads are hot leads — tagged and routed by project the same way
+    // as LeadsWebhookService.ingest.
     const project = await this.projectMatcher.matchPlatformLead(organizationId, { propertyInterest: dto.propertyInterest });
-    const allocation = await this.allocationService.allocateToManager(
+    const allocation = await this.allocationService.allocate(
       organizationId,
       project?.id ?? null,
       LeadIntakeChannel.PLATFORM,
@@ -318,7 +365,7 @@ export class LeadsService {
         type: LeadActivityType.CREATED,
         description: `Hot lead ingested from portal ${dto.source} (external id: ${dto.sourceLeadId})${
           project ? ` for project ${project.name}` : ''
-        }${assignedToId ? ' and auto-assigned to a manager' : ''}`,
+        }${assignedToId ? ' and auto-assigned' : ''}`,
         metadata: {
           assignedToId,
           source: dto.source,
@@ -353,10 +400,11 @@ export class LeadsService {
       throw new NotFoundException('Lead not found');
     }
 
-    // A Manager can only move leads held by them or their team — anything
-    // else (another team's lead, or an unassigned one) is the Admin's. That
-    // includes taking back a lead auto-allocated to one of their team.
-    if (actor.role === UserRole.MANAGER && lead.assignedToId !== actor.userId && lead.assignedTo?.managerId !== actor.userId) {
+    // Only leads held by the actor or someone in their team (at any depth)
+    // — anything else (another team's lead, or an unassigned one) is for the
+    // org-wide people. That includes taking back a lead auto-allocated to
+    // someone in their team.
+    if (!holdsInTeam(actor, lead)) {
       throw new NotFoundException('Lead not found');
     }
 
@@ -396,11 +444,7 @@ export class LeadsService {
     const ids = [...new Set(leadIds)];
 
     const leads = await this.prisma.lead.findMany({
-      where: {
-        id: { in: ids },
-        organizationId: actor.organizationId,
-        ...(actor.role === UserRole.MANAGER ? managerLeadScope(actor.userId) : {}),
-      },
+      where: { AND: [{ id: { in: ids }, organizationId: actor.organizationId }, teamLeadWhere(actor)] },
       include: { assignedTo: { select: { firstName: true, lastName: true } } },
     });
 
@@ -460,14 +504,18 @@ export class LeadsService {
 
   /**
    * After leads move to `assigneeId`: the one who moved them keeps view-only
-   * access (unless they kept the leads themselves), and the leads' open
-   * follow-up / site-visit To-Do tasks go to the new assignee.
+   * access (unless they kept the leads themselves), the leads' open
+   * follow-up / site-visit To-Do tasks go to the new assignee, and the new
+   * assignee stops being listed as a collaborator on them (they hold them now).
    */
   private async afterHandover(actor: AuthenticatedUser, leadIds: string[], assigneeId: string): Promise<void> {
     if (assigneeId !== actor.userId) {
       await this.recordHandovers(leadIds, actor.userId);
     }
     await this.autoTasks.moveToAssignee(leadIds, assigneeId);
+    for (const chunk of chunked(leadIds)) {
+      await this.prisma.leadCollaborator.deleteMany({ where: { leadId: { in: chunk }, userId: assigneeId } });
+    }
   }
 
   /** Notes that `userId` handed these leads over (see LeadHandover). */
@@ -503,34 +551,28 @@ export class LeadsService {
   }
 
   private assertCanAssign(actor: AuthenticatedUser): void {
-    if (!([UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.MANAGER] as UserRole[]).includes(actor.role)) {
-      throw new ForbiddenException('Only Managers, Admins, or Super Admins can assign leads');
+    if (!hasPermission(actor, 'leads.reassign')) {
+      throw new ForbiddenException('Your designation cannot assign leads to other people');
     }
   }
 
   /**
-   * Who a lead is being handed to: an active user in the org. Admins can
-   * move any lead to anyone across the organization — hot platform leads
-   * included (they only *start* with a Manager). A Manager can hand leads to
-   * themselves, their own team, or another Manager — never straight into
-   * someone else's team.
+   * Who a lead is being handed to: an active user in the org. Org-wide
+   * people can move any lead to anyone in the organization; everyone else
+   * to themselves or someone in their own team (at any depth) — never
+   * straight into another team.
    */
   private async findAssignTarget(actor: AuthenticatedUser, assignedToId: string): Promise<AssignTarget> {
     const target = await this.prisma.user.findFirst({
-      where: { id: assignedToId, organizationId: actor.organizationId, isActive: true },
+      where: { id: assignedToId, organizationId: actor.organizationId, isActive: true, isDeleted: false },
       select: { id: true, firstName: true, lastName: true, role: true, managerId: true },
     });
     if (!target) {
       throw new BadRequestException('assignedToId does not reference an active user in your organization');
     }
 
-    if (
-      actor.role === UserRole.MANAGER &&
-      target.id !== actor.userId &&
-      target.managerId !== actor.userId &&
-      target.role !== UserRole.MANAGER
-    ) {
-      throw new ForbiddenException('Managers can only assign a lead to themselves, their own team, or another Manager');
+    if (!isTeamMember(actor, target)) {
+      throw new ForbiddenException('You can only assign a lead to yourself or someone in your team');
     }
     return target;
   }
@@ -568,14 +610,18 @@ export class LeadsService {
         ...scope,
       },
       include: {
-        assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
+        assignedTo: ASSIGNEE_SUMMARY,
         project: PROJECT_SUMMARY,
         interestedProjects: INTERESTED_PROJECTS,
         importBatch: IMPORT_BATCH_SUMMARY,
+        collaborators: COLLABORATOR_IDS,
       },
       orderBy: { createdAt: 'desc' },
     });
-    return leads.map((lead) => ({ ...flattenInterestedProjects(lead), viewOnly: !hasFullLeadAccess(actor, lead) }));
+    return leads.map(({ collaborators, ...lead }) => ({
+      ...flattenInterestedProjects(lead),
+      viewOnly: !hasFullLeadAccess(actor, { ...lead, collaborators }),
+    }));
   }
 
   /**
@@ -591,18 +637,19 @@ export class LeadsService {
         OR: [{ assignedToId: null }, { assignedToId: { not: actor.userId } }],
       },
       include: {
-        assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
+        assignedTo: ASSIGNEE_SUMMARY,
         project: PROJECT_SUMMARY,
         interestedProjects: INTERESTED_PROJECTS,
+        collaborators: COLLABORATOR_IDS,
         handovers: { where: { userId: actor.userId }, select: { firstHandedAt: true, lastHandedAt: true } },
         activityLogs: { orderBy: { createdAt: 'desc' }, take: 1, select: { type: true, description: true, createdAt: true } },
       },
     });
 
     return leads
-      .map(({ handovers, activityLogs, ...lead }) => ({
+      .map(({ handovers, activityLogs, collaborators, ...lead }) => ({
         ...flattenInterestedProjects(lead),
-        viewOnly: !hasFullLeadAccess(actor, lead),
+        viewOnly: !hasFullLeadAccess(actor, { ...lead, collaborators }),
         handedOverAt: handovers[0]?.lastHandedAt ?? null,
         lastActivity: activityLogs[0] ?? null,
       }))
@@ -611,10 +658,10 @@ export class LeadsService {
 
   /**
    * How many leads have come in since the caller last opened the Leads list
-   * — drives the "new" dot on the Leads nav item. Admins count every new
-   * lead in the org; everyone else counts leads newly allocated into what
-   * `findAll` shows them (their own, plus their team's for a Manager),
-   * including reassignments.
+   * — drives the "new" dot on the Leads nav item. Org-wide people count
+   * every new lead in the org; everyone else counts leads newly allocated
+   * into what `findAll` shows them (their own and their team's), including
+   * reassignments.
    */
   async countUnseen(actor: AuthenticatedUser): Promise<number> {
     const user = await this.prisma.user.findUnique({
@@ -623,12 +670,10 @@ export class LeadsService {
     });
     if (!user) return 0;
 
-    const isPrivileged = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
-
     return this.prisma.lead.count({
       where: {
         organizationId: actor.organizationId,
-        ...(isPrivileged
+        ...(isOrgWide(actor)
           ? { createdAt: { gt: user.leadsSeenAt } }
           : { AND: [leadVisibilityWhere(actor), { assignedAt: { gt: user.leadsSeenAt } }] }),
       },
@@ -644,10 +689,10 @@ export class LeadsService {
       where: {
         id,
         organizationId: actor.organizationId,
-        // The list's scope — a Manager can't open another team's (or an
-        // unassigned) lead, an individual contributor only their own — plus,
-        // view-only, leads they handed over and leads interested in a project
-        // they're on the team of.
+        // The list's scope — their own team's leads and the ones they
+        // collaborate on, never another team's (or an unassigned) lead unless
+        // they're org-wide — plus, view-only, leads they handed over and
+        // leads interested in a project they're on the team of.
         ...leadReadableWhere(actor),
       },
       include: {
@@ -656,7 +701,10 @@ export class LeadsService {
           orderBy: { createdAt: 'desc' },
           include: { performedBy: { select: { firstName: true, lastName: true } } },
         },
-        assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, role: true, managerId: true } },
+        assignedTo: {
+          select: { ...ASSIGNEE_SUMMARY.select, designation: { select: { code: true, name: true } } },
+        },
+        collaborators: LEAD_COLLABORATORS,
         project: PROJECT_SUMMARY,
         interestedProjects: INTERESTED_PROJECTS,
         importBatch: IMPORT_BATCH_SUMMARY,
@@ -673,23 +721,26 @@ export class LeadsService {
       throw new NotFoundException('Lead not found');
     }
 
+    const { collaborators = [], assignedTo, ...rest } = lead;
     return {
-      ...flattenInterestedProjects(lead),
+      ...flattenInterestedProjects(rest),
+      assignedTo: assignedTo ? { ...assignedTo, designation: assignedTo.designation ?? null } : null,
+      collaborators: collaborators.map(toCollaboratorView),
       // Opened only to track it: no edits, stage changes or follow-ups.
       viewOnly: !hasFullLeadAccess(actor, lead),
+      canRequestTakeover: canRequestTakeover(actor, lead),
       activityLogs: await this.withUserNames(actor.organizationId, lead.activityLogs),
     };
   }
 
   /**
-   * The lead, if the actor may edit or delete its record: Admins/Super
-   * Admins any lead in the org; a Manager only leads that were added by
-   * hand or from an Excel sheet (portal/WhatsApp leads stay the Admin's)
-   * and that sit in their own team. Whoever a lead is assigned to may also
-   * edit it, whatever its source — but not delete it.
+   * The lead, if the actor may edit or delete its record. Editing: whoever
+   * can work on it — its assignee, anyone above them, the org-wide people
+   * and its collaborators. Deleting: only with the leads.delete permission,
+   * and only a lead held in the actor's own team (any lead, when org-wide).
    */
   private async findManageableLead(actor: AuthenticatedUser, leadId: string, action: 'edit' | 'delete') {
-    const isPrivileged = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
+    if (action === 'delete') this.assertCanDelete(actor);
 
     const lead = await this.prisma.lead.findFirst({
       where: {
@@ -701,41 +752,39 @@ export class LeadsService {
         assignedTo: { select: { firstName: true, lastName: true, managerId: true } },
         project: { select: { id: true, name: true } },
         interestedProjects: INTERESTED_PROJECTS,
+        collaborators: COLLABORATOR_IDS,
       },
     });
-    if (!lead) {
+    if (!lead || (action === 'delete' && !holdsInTeam(actor, lead))) {
       throw new NotFoundException('Lead not found');
     }
-
-    if (isPrivileged || (action === 'edit' && lead.assignedToId === actor.userId)) {
-      return lead;
-    }
-
-    if (actor.role !== UserRole.MANAGER) {
-      throw new ForbiddenException(`Only Managers, Admins, or Super Admins can ${action} leads`);
-    }
-    if (!isManuallyAddedLead(lead)) {
-      throw new ForbiddenException(
-        `Managers can only ${action} leads that were added manually or uploaded from Excel — ask an Admin to ${action} this one`,
-      );
-    }
-
     return lead;
+  }
+
+  private assertCanDelete(actor: AuthenticatedUser): void {
+    if (!hasPermission(actor, 'leads.delete')) {
+      throw new ForbiddenException('Your designation cannot delete leads');
+    }
   }
 
   private async actorSummary(actor: AuthenticatedUser): Promise<LeadChangeActor> {
     const user = await this.prisma.user.findUnique({
       where: { id: actor.userId },
-      select: { firstName: true, lastName: true },
+      select: { firstName: true, lastName: true, designation: { select: { name: true } } },
     });
-    return { id: actor.userId, role: actor.role, name: user ? `${user.firstName} ${user.lastName}` : actor.email };
+    return {
+      id: actor.userId,
+      role: actor.role,
+      name: user ? `${user.firstName} ${user.lastName}` : actor.email,
+      title: user?.designation?.name ?? null,
+    };
   }
 
   /**
    * Edits a lead's own details — name, numbers, email, project, interest,
-   * budget, referral. Admins can edit any lead; Managers the manually added
-   * and Excel-uploaded leads in their team; the assignee their own lead (see
-   * findManageableLead). The change is logged on the lead's timeline and the Admins are notified
+   * budget, referral — for whoever can work on the lead (see
+   * findManageableLead). The change is logged on the lead's timeline and
+   * oversight (the org-wide people and the assignee's seniors) is notified
    * with exactly what changed.
    */
   async updateDetails(actor: AuthenticatedUser, leadId: string, dto: UpdateLeadDetailsDto) {
@@ -853,23 +902,19 @@ export class LeadsService {
       },
     });
 
-    await this.leadNotifications.notifyDetailsUpdated(
-      { ...updated, assignedTo: lead.assignedTo },
-      await this.actorSummary(actor),
-      changes,
-    );
+    await this.leadNotifications.notifyDetailsUpdated(updated, await this.actorSummary(actor), changes);
 
     return this.findOne(actor, lead.id);
   }
 
   /**
-   * Permanently deletes a lead. Admins/Super Admins can delete any lead,
-   * whatever its status and whoever it's assigned to; Managers the manually
-   * added and Excel-uploaded leads in their team (see findManageableLead).
+   * Permanently deletes a lead — for those whose designation can delete
+   * leads: any lead in the org when org-wide, otherwise the leads held in
+   * their own team, whatever their status or source (see findManageableLead).
    * Its activity log and check-out report entries cascade with it and its
    * WhatsApp chat is deleted alongside it; tasks and employee activities that
    * pointed at it are kept, just unlinked (their leadId is SET NULL by the
-   * foreign key). The Admins are notified with a snapshot of what was removed.
+   * foreign key). Oversight is notified with a snapshot of what was removed.
    */
   async remove(actor: AuthenticatedUser, leadId: string): Promise<{ message: string; id: string }> {
     const lead = await this.findManageableLead(actor, leadId, 'delete');
@@ -910,10 +955,11 @@ export class LeadsService {
 
   /**
    * Permanently deletes every selected lead the actor may delete (same rule
-   * as `remove`: Admins any lead, Managers the manually added and
-   * Excel-uploaded leads in their team). Any others are skipped, not failed.
+   * as `remove`: any lead when org-wide, otherwise the leads held in their
+   * team). Any others are skipped, not failed.
    */
   async removeMany(actor: AuthenticatedUser, leadIds: string[]) {
+    this.assertCanDelete(actor);
     const ids = [...new Set(leadIds)];
     const deletedIds = await this.deleteLeads(actor, { id: { in: ids } }, null);
     return { attempted: ids.length, deleted: deletedIds.length, skipped: ids.length - deletedIds.length, deletedIds };
@@ -921,11 +967,11 @@ export class LeadsService {
 
   /**
    * Deletes, in one go, every lead that came from one uploaded Excel sheet —
-   * for a Manager, the ones in their own team. The upload itself stays in
-   * the Admin's upload history (with its original file).
+   * for someone who isn't org-wide, the ones held in their own team. The
+   * upload itself stays in the upload history (with its original file).
    */
   async removeImportBatchLeads(actor: AuthenticatedUser, batchId: string) {
-    this.manageableLeadsWhere(actor, 'delete');
+    this.assertCanDelete(actor);
     const batch = await this.prisma.leadImportBatch.findFirst({
       where: { id: batchId, organizationId: actor.organizationId },
       select: { id: true, fileName: true },
@@ -935,18 +981,9 @@ export class LeadsService {
     }
 
     const deletedIds = await this.deleteLeads(actor, { importBatchId: batch.id }, `from the sheet ${batch.fileName}`);
-    // Left over: other teams' leads, when a Manager cleared their own share.
+    // Left over: other teams' leads, when someone cleared their own team's share.
     const remaining = await this.prisma.lead.count({ where: { importBatchId: batch.id } });
     return { batchId: batch.id, fileName: batch.fileName, deleted: deletedIds.length, remaining, deletedIds };
-  }
-
-  /** `findManageableLead`'s rule as a query filter (after the same role check). */
-  private manageableLeadsWhere(actor: AuthenticatedUser, action: 'edit' | 'delete'): Prisma.LeadWhereInput {
-    const isPrivileged = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
-    if (!isPrivileged && actor.role !== UserRole.MANAGER) {
-      throw new ForbiddenException(`Only Managers, Admins, or Super Admins can ${action} leads`);
-    }
-    return isPrivileged ? {} : { AND: [managerLeadScope(actor.userId), MANUALLY_ADDED_LEADS] };
   }
 
   /**
@@ -957,8 +994,9 @@ export class LeadsService {
    */
   private async deleteLeads(actor: AuthenticatedUser, where: Prisma.LeadWhereInput, context: string | null): Promise<string[]> {
     const leads = await this.prisma.lead.findMany({
-      where: { AND: [where, { organizationId: actor.organizationId }, this.manageableLeadsWhere(actor, 'delete')] },
-      select: { id: true, leadNumber: true, fullName: true, assignedToId: true, assignedTo: { select: { managerId: true } } },
+      // `findManageableLead`'s delete rule as a query filter: the leads held in the actor's team.
+      where: { AND: [where, { organizationId: actor.organizationId }, teamLeadWhere(actor)] },
+      select: { id: true, leadNumber: true, fullName: true, assignedToId: true },
       orderBy: { leadNumber: 'asc' },
     });
     if (leads.length === 0) return [];
@@ -986,7 +1024,7 @@ export class LeadsService {
         count: leads.length,
         context,
         sampleNames: leads.slice(0, 5).map((l) => l.fullName),
-        affectedUserIds: [...new Set(leads.flatMap((l) => [l.assignedToId, l.assignedTo?.managerId]))],
+        affectedUserIds: [...new Set(leads.map((l) => l.assignedToId))],
       },
       await this.actorSummary(actor),
     );
@@ -1026,7 +1064,7 @@ export class LeadsService {
 
     const lead = await this.prisma.lead.findUnique({
       where: { id: leadId },
-      include: { assignedTo: { select: { id: true, managerId: true, role: true } } },
+      include: { assignedTo: { select: { id: true, managerId: true } }, collaborators: COLLABORATOR_IDS },
     });
     if (!lead || lead.organizationId !== actor.organizationId) {
       throw new NotFoundException('Lead not found');
@@ -1058,14 +1096,22 @@ export class LeadsService {
 
     const previousStatus = lead.status;
 
+    // Monthly conversion targets count a sale in the month it closed, and
+    // team/region reports credit it to whoever held it then and the seniors
+    // above them at that moment. Leaving Converted takes the sale back out.
+    const conversion = isSameStatus
+      ? {}
+      : newStatus === LeadStatus.CONVERTED
+        ? { convertedAt: new Date(), ...(await conversionCredit(this.prisma, lead.assignedToId)) }
+        : CLEARED_CONVERSION;
+
     const updated = await this.prisma.lead.update({
       where: { id: leadId },
       data: {
         status: newStatus,
         progressStage: newStatus === LeadStatus.IN_PROGRESS ? progressStage : null,
         progressStageNote: newStatus === LeadStatus.IN_PROGRESS ? progressStageNote ?? null : null,
-        // Monthly conversion targets count a sale in the month it closed.
-        ...(isSameStatus ? {} : { convertedAt: newStatus === LeadStatus.CONVERTED ? new Date() : null }),
+        ...conversion,
         ...(scheduledVisitAt ? { siteVisitDate: scheduledVisitAt, visitStatus: VisitStatus.SCHEDULED } : {}),
       },
     });
@@ -1110,13 +1156,7 @@ export class LeadsService {
         select: { autoReallocateLostLeads: true },
       });
       if (organization?.autoReallocateLostLeads) {
-        const reallocated = await this.reallocateLostLead(
-          updated,
-          lead.assignedToId,
-          `auto-shuffle (org setting)`,
-          null,
-          lead.assignedTo?.role,
-        );
+        const reallocated = await this.reallocateLostLead(updated, lead.assignedToId, `auto-shuffle (org setting)`);
         if (reallocated) {
           return reallocated;
         }
@@ -1128,24 +1168,20 @@ export class LeadsService {
 
   /**
    * Updates follow-up tracking fields (last contact, next follow-up, site
-   * visit, budget, plot size, booking probability/value, objections, etc). Same access rule as
-   * `updateStatus`: the lead's assignee, their Manager, or an Admin/Super
-   * Admin.
+   * visit, budget, plot size, booking probability/value, objections, etc).
+   * Same access rule as `updateStatus`: whoever can work on the lead — its
+   * assignee, anyone above them, the org-wide people and its collaborators.
    */
   async updateFollowUp(actor: AuthenticatedUser, leadId: string, dto: UpdateLeadFollowUpDto): Promise<Lead> {
     const lead = await this.prisma.lead.findUnique({
       where: { id: leadId },
-      include: { assignedTo: { select: { id: true, managerId: true } } },
+      include: { assignedTo: { select: { id: true, managerId: true } }, collaborators: COLLABORATOR_IDS },
     });
     if (!lead || lead.organizationId !== actor.organizationId) {
       throw new NotFoundException('Lead not found');
     }
 
-    const isOwnLead = lead.assignedToId === actor.userId;
-    const isManagerOfAssignee = actor.role === UserRole.MANAGER && lead.assignedTo?.managerId === actor.userId;
-    const isPrivileged = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
-
-    if (!isOwnLead && !isManagerOfAssignee && !isPrivileged) {
+    if (!hasFullLeadAccess(actor, lead)) {
       throw new ForbiddenException("You do not have permission to update this lead's follow-up details");
     }
 
@@ -1245,25 +1281,35 @@ export class LeadsService {
   }
 
   /**
-   * One row per sales executive: lead volume, visit/booking activity, and
-   * conversion rates, computed from the Lead follow-up/sheet fields.
-   * Managers see only their own direct reports; Admins/Super Admins see the
-   * whole organization.
+   * One row per person in the actor's team who works leads (the whole
+   * organization for org-wide people): lead volume, visit/booking activity,
+   * conversion rates, sales credited to them and the leads they collaborate
+   * on. Needs the reports.view permission.
+   *
+   * `conversions` counts by the credit fixed when each lead was converted
+   * (`convertedById`), so a sale stays with whoever closed it even after the
+   * lead is reassigned; leads converted before that was recorded count for
+   * their current assignee.
    */
   async getTeamPerformance(actor: AuthenticatedUser) {
-    if (!([UserRole.MANAGER, UserRole.ADMIN, UserRole.SUPER_ADMIN] as UserRole[]).includes(actor.role)) {
-      throw new ForbiddenException('Only Managers, Admins, or Super Admins can view team performance');
+    if (!hasPermission(actor, 'reports.view')) {
+      throw new ForbiddenException('Your designation cannot view team performance');
     }
 
     const executives = await this.prisma.user.findMany({
       where: {
-        organizationId: actor.organizationId,
-        isActive: true,
-        isDeleted: false,
-        role: { in: [UserRole.PRESALES, UserRole.POSTSALES, UserRole.AGENT] },
-        ...(actor.role === UserRole.MANAGER ? { managerId: actor.userId } : {}),
+        AND: [
+          { organizationId: actor.organizationId, isActive: true, isDeleted: false },
+          actorTeamUserWhere(actor),
+          {
+            OR: [
+              { designation: { receivesLeads: true } },
+              { designationId: null, role: { in: [UserRole.PRESALES, UserRole.POSTSALES, UserRole.AGENT] } },
+            ],
+          },
+        ],
       },
-      select: { id: true, firstName: true, lastName: true, role: true },
+      select: { id: true, firstName: true, lastName: true, role: true, designation: { select: { code: true, name: true } } },
       orderBy: { firstName: 'asc' },
     });
 
@@ -1271,18 +1317,41 @@ export class LeadsService {
       return [];
     }
 
-    const leads = await this.prisma.lead.findMany({
-      where: { organizationId: actor.organizationId, assignedToId: { in: executives.map((e) => e.id) } },
-      select: {
-        assignedToId: true,
-        status: true,
-        leadTemperature: true,
-        visitStatus: true,
-        bookingStatus: true,
-        bookingValue: true,
-        nextFollowUpAt: true,
-      },
-    });
+    const executiveIds = executives.map((e) => e.id);
+    const [leads, converted, collaborations] = await Promise.all([
+      this.prisma.lead.findMany({
+        where: { organizationId: actor.organizationId, assignedToId: { in: executiveIds } },
+        select: {
+          assignedToId: true,
+          status: true,
+          leadTemperature: true,
+          visitStatus: true,
+          bookingStatus: true,
+          bookingValue: true,
+          nextFollowUpAt: true,
+        },
+      }),
+      this.prisma.lead.findMany({
+        where: {
+          organizationId: actor.organizationId,
+          status: LeadStatus.CONVERTED,
+          OR: [{ convertedById: { in: executiveIds } }, { convertedById: null, assignedToId: { in: executiveIds } }],
+        },
+        select: { convertedById: true, assignedToId: true },
+      }),
+      this.prisma.leadCollaborator.groupBy({
+        by: ['userId'],
+        where: { userId: { in: executiveIds }, lead: { organizationId: actor.organizationId } },
+        _count: { _all: true },
+      }),
+    ]);
+
+    const conversionsBy = new Map<string, number>();
+    for (const l of converted) {
+      const creditedTo = l.convertedById ?? l.assignedToId!;
+      conversionsBy.set(creditedTo, (conversionsBy.get(creditedTo) ?? 0) + 1);
+    }
+    const collaborationsBy = new Map(collaborations.map((c) => [c.userId, c._count._all]));
 
     const byExecutive = new Map<string, typeof leads>();
     for (const lead of leads) {
@@ -1312,6 +1381,7 @@ export class LeadsService {
         userId: exec.id,
         fullName: `${exec.firstName} ${exec.lastName}`,
         role: exec.role,
+        designation: exec.designation ? { code: exec.designation.code, name: exec.designation.name } : null,
         totalLeads,
         hotLeads,
         visitsPlanned,
@@ -1319,6 +1389,8 @@ export class LeadsService {
         bookings,
         bookingValue,
         overdueFollowUps,
+        conversions: conversionsBy.get(exec.id) ?? 0,
+        collaboratingOn: collaborationsBy.get(exec.id) ?? 0,
         visitConversionPct: visitsPlanned > 0 ? round1((visitsDone / visitsPlanned) * 100) : 0,
         leadToBookingPct: totalLeads > 0 ? round1((bookings / totalLeads) * 100) : 0,
       };
@@ -1328,25 +1400,24 @@ export class LeadsService {
   /**
    * Bulk "shuffle" action for Manual mode: reassigns the given lost leads (or
    * every currently-lost lead in scope, if `leadIds` is omitted) to a
-   * different eligible team member each — never back to whoever lost it.
-   * A Manager's shuffle stays inside their own team: only their direct
-   * reports' lost leads, handed only to another of their direct reports.
-   * Admins/Super Admins can shuffle any lost lead across the whole org.
+   * different person who receives leads — never back to whoever lost it,
+   * and preferably someone in that person's own team (see
+   * LeadAllocationService.selectReassignee). Needs the leads.reassign
+   * permission. Someone who isn't org-wide shuffles only the lost leads held
+   * in their team, handed only to someone else in it; org-wide people any
+   * lost lead in the organization.
    */
   async shuffleLostLeads(actor: AuthenticatedUser, leadIds?: string[]) {
-    if (!([UserRole.MANAGER, UserRole.ADMIN, UserRole.SUPER_ADMIN] as UserRole[]).includes(actor.role)) {
-      throw new ForbiddenException('Only Managers, Admins, or Super Admins can shuffle lost leads');
-    }
-    const teamManagerId = actor.role === UserRole.MANAGER ? actor.userId : null;
+    this.assertCanAssign(actor);
+    const withinUserIds = isOrgWide(actor) ? null : teamUserIds(actor);
 
     const lostLeads = await this.prisma.lead.findMany({
       where: {
-        organizationId: actor.organizationId,
-        status: LeadStatus.LOST,
-        ...(leadIds ? { id: { in: leadIds } } : {}),
-        ...(teamManagerId ? { assignedTo: { managerId: teamManagerId } } : {}),
+        AND: [
+          { organizationId: actor.organizationId, status: LeadStatus.LOST, ...(leadIds ? { id: { in: leadIds } } : {}) },
+          teamLeadWhere(actor),
+        ],
       },
-      include: { assignedTo: { select: { id: true, role: true } } },
     });
 
     const results: { leadId: string; reassignedToId: string | null }[] = [];
@@ -1356,8 +1427,7 @@ export class LeadsService {
         lead,
         lead.assignedToId,
         `manual shuffle by ${actor.email}`,
-        teamManagerId,
-        lead.assignedTo?.role,
+        withinUserIds,
       );
       results.push({ leadId: lead.id, reassignedToId: reallocated?.assignedToId ?? null });
     }
@@ -1370,25 +1440,23 @@ export class LeadsService {
   }
 
   /**
-   * Hands a lost lead to a different eligible team member (excluding
+   * Hands a lost lead to a different person who receives leads (excluding
    * whoever just lost it) and flips it back to ASSIGNED so it re-enters the
    * new owner's active pipeline. Returns null (leaving the lead LOST) if no
-   * one else is eligible right now. `teamManagerId` keeps the lead inside
-   * that Manager's team; `holderRole` is the role of whoever lost it.
+   * one else is eligible right now. `withinUserIds` keeps the lead inside
+   * that team (the shuffling person's).
    */
   private async reallocateLostLead(
     lead: Lead,
     excludeUserId: string,
     reason: string,
-    teamManagerId: string | null = null,
-    holderRole?: UserRole | null,
+    withinUserIds: string[] | null = null,
   ): Promise<Lead | null> {
     const newAssigneeId = await this.allocationService.selectReassignee(
       lead.organizationId,
       excludeUserId,
       lead.projectId,
-      reallocationPool(lead.intakeChannel, holderRole),
-      teamManagerId,
+      withinUserIds,
     );
     if (!newAssigneeId) {
       return null;
@@ -1400,6 +1468,7 @@ export class LeadsService {
       include: { assignedTo: { select: { firstName: true, lastName: true } } },
     });
     await this.autoTasks.moveToAssignee([lead.id], newAssigneeId);
+    await this.prisma.leadCollaborator.deleteMany({ where: { leadId: lead.id, userId: newAssigneeId } });
     const newAssigneeName = updated.assignedTo
       ? `${updated.assignedTo.firstName} ${updated.assignedTo.lastName}`
       : 'a different team member';
@@ -1419,5 +1488,143 @@ export class LeadsService {
     });
 
     return updated;
+  }
+
+  // --- Collaborators ----------------------------------------------------------
+
+  /** A lead's collaborators, first added first — for anyone who can open the lead. */
+  async listCollaborators(actor: AuthenticatedUser, leadId: string): Promise<LeadCollaboratorView[]> {
+    const lead = await this.prisma.lead.findFirst({
+      where: { id: leadId, organizationId: actor.organizationId, ...leadReadableWhere(actor) },
+      select: { collaborators: LEAD_COLLABORATORS },
+    });
+    if (!lead) {
+      throw new NotFoundException('Lead not found');
+    }
+    return lead.collaborators.map(toCollaboratorView);
+  }
+
+  /**
+   * Marks someone as working on a lead alongside its assignee: they can see
+   * and work on it like the assignee does (status, follow-ups, details), but
+   * the sale stays credited to the assignee. Whoever can work on the lead may
+   * add any active member of the organization other than its assignee. The
+   * collaborator is notified and the lead's timeline notes it. Returns the
+   * lead's collaborators.
+   */
+  async addCollaborator(
+    actor: AuthenticatedUser,
+    leadId: string,
+    userId: string,
+    note?: string | null,
+  ): Promise<LeadCollaboratorView[]> {
+    const lead = await this.findWorkableLead(actor, leadId);
+    if (userId === lead.assignedToId) {
+      throw new BadRequestException('This person already holds the lead');
+    }
+    const user = await this.prisma.user.findFirst({
+      where: { id: userId, organizationId: actor.organizationId, isActive: true, isDeleted: false },
+      select: { firstName: true, lastName: true },
+    });
+    if (!user) {
+      throw new BadRequestException('userId does not reference an active user in your organization');
+    }
+    const name = `${user.firstName} ${user.lastName}`;
+    const alreadyThere = () => new ConflictException(`${name} is already a collaborator on this lead`);
+    if (lead.collaborators.some((c) => c.userId === userId)) {
+      throw alreadyThere();
+    }
+
+    const cleanNote = note?.trim() || null;
+    try {
+      await this.prisma.leadCollaborator.create({
+        data: { leadId: lead.id, userId, addedById: actor.userId, note: cleanNote },
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw alreadyThere();
+      throw error;
+    }
+
+    const before = lead.collaborators.map((c) => `${c.user.firstName} ${c.user.lastName}`);
+    await this.logCollaboratorChange(actor, lead.id, `${name} added as a collaborator`, before, [...before, name], {
+      collaboratorAddedId: userId,
+      note: cleanNote,
+    });
+    await this.leadNotifications.notifyCollaboratorAdded(lead, userId, await this.actorSummary(actor), cleanNote);
+
+    return this.collaboratorViews(lead.id);
+  }
+
+  /** Takes someone off a lead's collaborators (anyone who can work on the lead, the collaborator included). */
+  async removeCollaborator(actor: AuthenticatedUser, leadId: string, userId: string): Promise<LeadCollaboratorView[]> {
+    const lead = await this.findWorkableLead(actor, leadId);
+    const removed = lead.collaborators.find((c) => c.userId === userId);
+    if (!removed) {
+      throw new NotFoundException('That person is not a collaborator on this lead');
+    }
+
+    await this.prisma.leadCollaborator.deleteMany({ where: { leadId: lead.id, userId } });
+
+    const name = (c: (typeof lead.collaborators)[number]) => `${c.user.firstName} ${c.user.lastName}`;
+    const before = lead.collaborators.map(name);
+    await this.logCollaboratorChange(
+      actor,
+      lead.id,
+      `${name(removed)} removed as a collaborator`,
+      before,
+      lead.collaborators.filter((c) => c.userId !== userId).map(name),
+      { collaboratorRemovedId: userId },
+    );
+
+    return this.collaboratorViews(lead.id);
+  }
+
+  /** The lead, if the actor can work on it (not just view it). */
+  private async findWorkableLead(actor: AuthenticatedUser, leadId: string) {
+    const lead = await this.prisma.lead.findFirst({
+      where: { id: leadId, organizationId: actor.organizationId, ...leadReadableWhere(actor) },
+      select: {
+        id: true,
+        organizationId: true,
+        leadNumber: true,
+        fullName: true,
+        assignedToId: true,
+        assignedTo: { select: { managerId: true } },
+        collaborators: { select: { userId: true, user: { select: { firstName: true, lastName: true } } } },
+      },
+    });
+    if (!lead) {
+      throw new NotFoundException('Lead not found');
+    }
+    if (!hasFullLeadAccess(actor, lead)) {
+      throw new ForbiddenException('You can only view this lead — ask someone in its team to change its collaborators');
+    }
+    return lead;
+  }
+
+  private async collaboratorViews(leadId: string): Promise<LeadCollaboratorView[]> {
+    const rows = await this.prisma.leadCollaborator.findMany({ where: { leadId }, ...LEAD_COLLABORATORS });
+    return rows.map(toCollaboratorView);
+  }
+
+  /** A collaborator change on the lead's timeline, shaped like a details edit (from → to). */
+  private async logCollaboratorChange(
+    actor: AuthenticatedUser,
+    leadId: string,
+    summary: string,
+    before: string[],
+    after: string[],
+    extra: Record<string, string | null>,
+  ): Promise<void> {
+    const list = (names: string[]) => (names.length ? names.join(', ') : '—');
+    await this.prisma.leadActivityLog.create({
+      data: {
+        leadId,
+        type: LeadActivityType.DETAILS_UPDATED,
+        description: `${summary} by ${actor.email}`,
+        performedById: actor.userId,
+        metadata: { changes: [{ label: 'Collaborators', from: list(before), to: list(after) }], ...extra },
+      },
+    });
   }
 }

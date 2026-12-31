@@ -16,6 +16,8 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { uploadedFileName } from '../../../common/utils/upload.util';
 import { INDIVIDUAL_CONTRIBUTOR_ROLES } from '../../../common/utils/lead-scope.util';
+import { isOrgWide } from '../../../common/access/access.util';
+import { actorTeamUserWhere, actorTitle, isTeamMember } from '../utils/lead-team.util';
 import { LeadAllocationService, QuotaSplitter, UploadQuota, UploadSplitter } from './lead-allocation.service';
 import { LeadImportStorageService, SHEET_MIME_TYPES } from './lead-import-storage.service';
 import { alternatePhoneFields, formatSourceLabel, normalizePhones } from './lead-dedup.service';
@@ -99,8 +101,12 @@ function toBatchResponse({ collaborators, fileStorageKey, _count, ...batch }: Ba
   };
 }
 
-function uploaderLabel(role: UserRole, name: string): string {
-  return `${role === UserRole.MANAGER ? 'Manager' : 'Admin'} ${name}`;
+/**
+ * Which uploads the actor can see: every one in the org for org-wide
+ * people, otherwise those uploaded by them or someone in their team.
+ */
+function uploadsWhere(actor: AuthenticatedUser): Prisma.LeadImportBatchWhereInput {
+  return isOrgWide(actor) ? {} : { uploadedBy: actorTeamUserWhere(actor) };
 }
 
 /** Who the uploader wants the sheet's leads to go to, as the upload form sends it. */
@@ -114,7 +120,7 @@ export interface ImportAllocationRequest {
 }
 
 const NOBODY_AVAILABLE: Record<LeadImportAllocationMode, string> = {
-  ALL_TEAMS: 'no presales team member was available',
+  ALL_TEAMS: 'nobody who receives leads was available',
   MANAGERS_AND_TEAMS: 'nobody in the picked managers’ teams was available',
   MANAGERS_ONLY: 'none of the picked managers was available',
   CUSTOM: 'everyone already had the number of leads they were given',
@@ -123,22 +129,25 @@ const NOBODY_AVAILABLE: Record<LeadImportAllocationMode, string> = {
 const MAX_CUSTOM_RECIPIENTS = 200;
 
 /**
- * "Upload leads from Excel", for Admins and Managers: the file is read and
- * checked up front (a bad file is rejected before anything is saved) and
- * kept on disk for the Admin to download later, then its rows are imported
- * in the background — each one marked as provided by the uploader — while
- * the uploader's screen polls the batch for progress.
+ * "Upload leads from Excel", for anyone whose designation can import leads:
+ * the file is read and checked up front (a bad file is rejected before
+ * anything is saved) and kept on disk for download later (by those who can
+ * export), then its rows are imported in the background — each one marked as
+ * provided by the uploader — while the uploader's screen polls the batch for
+ * progress.
  *
  * Unlike the other ways leads come in, a sheet is not checked for numbers
  * already in the CRM (or repeated within the sheet): every readable row
  * becomes a lead. `duplicateCount` stays on the batch and the preview, always
  * 0 for new uploads, so older uploads and clients still read the same.
  *
- * The uploader chooses who gets the leads: every Manager's presales team;
- * specific Managers — each of whom gets an equal share, kept to themselves
- * or spread across themselves and their presales team; or a custom split,
- * naming people and how many leads each gets (the sheet is counted first —
- * see previewImport — so they know what there is to give out).
+ * The uploader chooses who gets the leads: everyone who receives leads (the
+ * whole organization for org-wide people, otherwise the uploader's own
+ * team), one after another; specific managers — each of whom gets an equal
+ * share, kept to themselves or spread across the people in their team who
+ * receive leads; or a custom split, naming people and how many leads each
+ * gets (the sheet is counted first — see previewImport — so they know what
+ * there is to give out).
  */
 @Injectable()
 export class LeadImportService implements OnModuleInit {
@@ -267,14 +276,10 @@ export class LeadImportService implements OnModuleInit {
     return new Map(projects.map((p) => [p.name.trim().toLowerCase(), p.id]));
   }
 
-  /** One upload's progress and outcome — a Manager can only follow their own uploads. */
+  /** One upload's progress and outcome — their own team's uploads, unless the actor is org-wide. */
   async getBatch(actor: AuthenticatedUser, id: string) {
     const batch = await this.prisma.leadImportBatch.findFirst({
-      where: {
-        id,
-        organizationId: actor.organizationId,
-        ...(actor.role === UserRole.MANAGER ? { uploadedById: actor.userId } : {}),
-      },
+      where: { id, organizationId: actor.organizationId, ...uploadsWhere(actor) },
       include: BATCH_INCLUDE,
     });
     if (!batch) {
@@ -284,12 +289,13 @@ export class LeadImportService implements OnModuleInit {
   }
 
   /**
-   * Every sheet uploaded in the org, newest first — for the Admin's upload
-   * history: when, by whom, shared with which collaborators, and how it went.
-   * Row-level issues are left out here; getBatch has them.
+   * The upload history, newest first — every sheet in the org for org-wide
+   * people, otherwise the ones they or their team uploaded: when, by whom,
+   * shared with which collaborators, and how it went. Row-level issues are
+   * left out here; getBatch has them.
    */
   async listBatches(actor: AuthenticatedUser, page = 1, pageSize = 25) {
-    const where: Prisma.LeadImportBatchWhereInput = { organizationId: actor.organizationId };
+    const where: Prisma.LeadImportBatchWhereInput = { organizationId: actor.organizationId, ...uploadsWhere(actor) };
     const [batches, total] = await Promise.all([
       this.prisma.leadImportBatch.findMany({
         where,
@@ -309,10 +315,10 @@ export class LeadImportService implements OnModuleInit {
     };
   }
 
-  /** The sheet exactly as it was uploaded, for the Admin to download. */
+  /** The sheet exactly as it was uploaded, to download — from the uploads the actor can see. */
   async openFile(actor: AuthenticatedUser, id: string) {
     const batch = await this.prisma.leadImportBatch.findFirst({
-      where: { id, organizationId: actor.organizationId },
+      where: { id, organizationId: actor.organizationId, ...uploadsWhere(actor) },
       select: { fileName: true, fileStorageKey: true, fileMimeType: true },
     });
     if (!batch) {
@@ -336,10 +342,12 @@ export class LeadImportService implements OnModuleInit {
   }
 
   /**
-   * Who the sheet goes to. Anyone uploading may send it to every team or
-   * pick Managers — a Manager picks themselves to take a share. A client
-   * from before there was a choice sends no mode: an Admin's sheet then goes
-   * to every team, a Manager's to themselves and their collaborators.
+   * Who the sheet goes to. Anyone uploading may send it to everyone (their
+   * whole team, or the whole org for org-wide people) or pick managers —
+   * including managers of other teams, as collaborators — and picks
+   * themselves to take a share. A client from before there was a choice
+   * sends no mode: an org-wide uploader's sheet then goes to everyone, anyone
+   * else's to themselves and their collaborators.
    */
   private async resolveAllocation(
     actor: AuthenticatedUser,
@@ -362,10 +370,10 @@ export class LeadImportService implements OnModuleInit {
       throw new BadRequestException('customAllocations only goes with the CUSTOM allocation mode');
     }
 
-    const isManager = actor.role === UserRole.MANAGER;
+    const teamUploader = !isOrgWide(actor);
     const mode =
-      allocationMode ?? (isManager ? LeadImportAllocationMode.MANAGERS_AND_TEAMS : LeadImportAllocationMode.ALL_TEAMS);
-    const olderClientIds = !allocationMode && isManager ? [actor.userId, ...collaboratorIds] : collaboratorIds;
+      allocationMode ?? (teamUploader ? LeadImportAllocationMode.MANAGERS_AND_TEAMS : LeadImportAllocationMode.ALL_TEAMS);
+    const olderClientIds = !allocationMode && teamUploader ? [actor.userId, ...collaboratorIds] : collaboratorIds;
     const ids = [...new Set(managerIds ?? olderClientIds)];
 
     if (mode === LeadImportAllocationMode.ALL_TEAMS) {
@@ -378,6 +386,7 @@ export class LeadImportService implements OnModuleInit {
       throw new BadRequestException('Pick at least one manager to share this sheet with');
     }
 
+    // "Managers": anyone who leads a team (Director down to RM, or a legacy Manager).
     const managers = await this.prisma.user.findMany({
       where: {
         id: { in: ids },
@@ -397,9 +406,9 @@ export class LeadImportService implements OnModuleInit {
 
   /**
    * A custom split, as the upload form sends it: who gets how many leads.
-   * The same reach as assigning a lead by hand — an Admin can name any
-   * Manager or team member; a Manager themselves, their own team, or
-   * another Manager. Unlike the equal-share modes, people get their number
+   * An org-wide uploader can name any manager or team member; anyone else
+   * themselves, anyone in their own team, or another team's manager (a
+   * collaborator). Unlike the equal-share modes, people get their number
    * even if they're absent today: the uploader named them.
    */
   private async resolveQuotas(actor: AuthenticatedUser, raw: string | undefined): Promise<UploadQuota[]> {
@@ -449,11 +458,8 @@ export class LeadImportService implements OnModuleInit {
     if (users.length !== countByUser.size) {
       throw new BadRequestException('One or more of the people picked aren’t active managers or team members in your organization');
     }
-    if (
-      actor.role === UserRole.MANAGER &&
-      users.some((u) => u.id !== actor.userId && u.managerId !== actor.userId && u.role !== UserRole.MANAGER)
-    ) {
-      throw new ForbiddenException('Managers can only give leads to themselves, their own team, or another Manager');
+    if (!isOrgWide(actor) && users.some((u) => !isTeamMember(actor, u) && u.role !== UserRole.MANAGER)) {
+      throw new ForbiddenException('You can only give leads to yourself, people in your team, or another team’s manager');
     }
 
     const userById = new Map(users.map((u) => [u.id, u]));
@@ -508,7 +514,7 @@ export class LeadImportService implements OnModuleInit {
       'A lead with more than one mobile number: put them all in the Mobile No. cell separated by commas, e.g. "9876543210, 9123456789". The first is the main number; the others are saved as alternate numbers of the same lead.',
       'Keep the Mobile No. column formatted as Text (Home → Number → Text) — otherwise Excel reads comma-separated numbers as one long number and the digits are lost.',
       'Every row is imported as a new lead, even when its mobile number is already in the CRM or repeated in the sheet — remove any rows you don’t want added again.',
-      'Leads are marked as provided by you. When uploading, you choose who gets them: every manager’s presales team, or specific managers — each picked manager gets an equal share, kept to themselves or spread across themselves and their team; or a custom split, where you say how many leads each person gets.',
+      'Leads are marked as provided by you. When uploading, you choose who gets them: everyone in your team who receives leads, one after another; or specific managers — each picked manager gets an equal share, kept to themselves or spread across their team; or a custom split, where you say how many leads each person gets.',
       `Up to ${MAX_IMPORT_ROWS.toLocaleString('en-IN')} leads and 10 MB per file. Columns not listed above are ignored.`,
     ]) {
       help.addRow({ header: 'Note', hint: note });
@@ -607,19 +613,19 @@ export class LeadImportService implements OnModuleInit {
     }: { mode: LeadImportAllocationMode; managerIds: string[]; managerNames: string[]; quotas?: UploadQuota[] },
   ): Promise<void> {
     const { organizationId } = actor;
-    const providedBy = uploaderLabel(actor.role, uploaderName);
+    const teamUploader = !isOrgWide(actor);
+    const providedBy = `${actorTitle(actor)} ${uploaderName}`;
     // With nobody available among those picked — or leads left over once a
-    // custom split is used up — a Manager's leads fall back to the Manager
-    // themselves: left unassigned, they'd drop out of view (unassigned
-    // leads are the Admin's to hand out).
-    const fallbackAssignee =
-      actor.role === UserRole.MANAGER
-        ? {
-            userId: actor.userId,
-            name: uploaderName,
-            team: { managerId: actor.userId, managerName: uploaderName, members: [] },
-          }
-        : null;
+    // custom split is used up — the leads of an uploader who isn't org-wide
+    // fall back to the uploader themselves: left unassigned, they'd drop out
+    // of view (unassigned leads are the org-wide people's to hand out).
+    const fallbackAssignee = teamUploader
+      ? {
+          userId: actor.userId,
+          name: uploaderName,
+          team: { managerId: actor.userId, managerName: uploaderName, members: [] },
+        }
+      : null;
     const counts = { processedRows: 0, createdCount: 0, duplicateCount: 0, failedCount: 0 };
     // Rows that weren't imported are kept apart from mere warnings, so a
     // sheet full of warnings can't crowd them out of the stored list.
@@ -640,6 +646,7 @@ export class LeadImportService implements OnModuleInit {
             mode === LeadImportAllocationMode.ALL_TEAMS
               ? undefined
               : { ids: managerIds, withTeams: mode === LeadImportAllocationMode.MANAGERS_AND_TEAMS },
+            teamUploader ? actor.userId : null,
           );
       const projectIdByName = await this.projectIdsByName(organizationId);
       let lastFlush = Date.now();
@@ -747,7 +754,7 @@ export class LeadImportService implements OnModuleInit {
 
     await this.leadNotifications.notifyBulkUpload({
       organizationId,
-      uploader: { id: actor.userId, name: uploaderName, role: actor.role },
+      uploader: { id: actor.userId, name: uploaderName, role: actor.role, title: actorTitle(actor) },
       allocationMode: mode,
       managerNames,
       fileName,

@@ -19,6 +19,9 @@ import { SuspendOrganizationDto } from '../dto/suspend-organization.dto';
 import { ReactivateOrganizationDto } from '../dto/reactivate-organization.dto';
 import { ListOrganizationsQueryDto } from '../dto/list-organizations-query.dto';
 import { CreateOrgAdminDto } from '../dto/create-org-admin.dto';
+import { mdDesignationId, seedDefaultDesignations } from '../../../../common/access/designation-seed';
+import { HierarchyService } from '../../../../common/access/hierarchy.service';
+import { AccessService } from '../../../../common/access/access.service';
 
 const SALT_ROUNDS = 12;
 
@@ -38,6 +41,8 @@ export class OrganizationsService {
     private readonly configService: ConfigService,
     private readonly mailService: MailService,
     private readonly verificationService: VerificationService,
+    private readonly hierarchy: HierarchyService,
+    private readonly access: AccessService,
   ) {}
 
   private buildVerifyUrl(token: string): string {
@@ -93,7 +98,9 @@ export class OrganizationsService {
 
     // Every organization is created with its first admin, so the welcome +
     // verification email always has a recipient and the org can never come
-    // into existence already verified.
+    // into existence already verified. The org gets the 8 default
+    // designations, and its first admin is the Managing Director and a
+    // system admin (role stays ADMIN, the legacy value for MD).
     const adminPassword = dto.admin.adminPassword ?? generateTempPassword();
     const adminPasswordHash = await bcrypt.hash(adminPassword, SALT_ROUNDS);
 
@@ -124,6 +131,7 @@ export class OrganizationsService {
         },
       });
 
+      await seedDefaultDesignations(tx, org.id);
       const createdAdmin = await tx.user.create({
         data: {
           organizationId: org.id,
@@ -132,11 +140,14 @@ export class OrganizationsService {
           firstName: dto.admin.adminFirstName,
           lastName: dto.admin.adminLastName,
           role: UserRole.ADMIN,
+          designationId: await mdDesignationId(tx, org.id),
+          isSystemAdmin: true,
           createdById: actor.userId,
           isVerified: false,
           isTemporaryPassword: true,
         },
       });
+      await this.hierarchy.rebuild(org.id, tx);
 
       await tx.userAuditLog.create({
         data: {
@@ -172,7 +183,10 @@ export class OrganizationsService {
   }
 
   // Adds an Admin to an organization. Not restricted to "first" admin only —
-  // an org can have as many Admins as needed, added at any time.
+  // an org can have as many Admins as needed, added at any time. Each one is
+  // a system admin (a company person who can change anything, not a rank in
+  // the sales hierarchy). If the organization has no Managing Director yet
+  // (e.g. the first admin was deleted), the new admin also becomes the MD.
   async addAdmin(actor: AuthenticatedUser, organizationId: string, dto: CreateOrgAdminDto) {
     this.assertSuperAdmin(actor);
 
@@ -194,6 +208,10 @@ export class OrganizationsService {
     const passwordHash = await bcrypt.hash(adminPassword, SALT_ROUNDS);
 
     const admin = await this.prisma.$transaction(async (tx) => {
+      const mdId = await mdDesignationId(tx, organizationId);
+      const hasMd = await tx.user.count({
+        where: { organizationId, designationId: mdId, isDeleted: false, isActive: true },
+      });
       const newAdmin = await tx.user.create({
         data: {
           organizationId,
@@ -202,11 +220,14 @@ export class OrganizationsService {
           firstName: dto.adminFirstName,
           lastName: dto.adminLastName,
           role: UserRole.ADMIN,
+          designationId: hasMd > 0 ? null : mdId,
+          isSystemAdmin: true,
           createdById: actor.userId,
           isVerified: false,
           isTemporaryPassword: true,
         },
       });
+      await this.hierarchy.rebuild(organizationId, tx);
 
       await tx.userAuditLog.create({
         data: {
@@ -218,6 +239,7 @@ export class OrganizationsService {
 
       return newAdmin;
     });
+    this.access.invalidateOrganization(organizationId);
 
     const token = await this.verificationService.issueToken(admin.id, VerificationTokenType.ORG_ADMIN_VERIFY, organization.id);
     const emailDelivery = await this.mailService.attempt(() =>

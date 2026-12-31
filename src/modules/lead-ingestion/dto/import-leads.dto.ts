@@ -23,10 +23,11 @@ export class ImportLeadsDto {
     required: false,
     enum: LeadImportAllocationMode,
     description:
-      'Who gets the sheet’s leads. ALL_TEAMS: every Manager’s presales team. MANAGERS_AND_TEAMS: the Managers in ' +
-      '`managerIds`, each sharing their part with their presales team. MANAGERS_ONLY: those Managers themselves. ' +
+      'Who gets the sheet’s leads. ALL_TEAMS: everyone who receives leads, one after another — the whole org for ' +
+      'org-wide uploaders, otherwise the uploader’s team. MANAGERS_AND_TEAMS: the managers in `managerIds`, each ' +
+      'sharing their part with the people in their team who receive leads. MANAGERS_ONLY: those managers themselves. ' +
       'CUSTOM: the people and numbers in `customAllocations`. ' +
-      'Left out, an Admin’s upload is ALL_TEAMS and a Manager’s MANAGERS_AND_TEAMS for themselves.',
+      'Left out, an org-wide uploader’s upload is ALL_TEAMS and anyone else’s MANAGERS_AND_TEAMS for themselves.',
   })
   @IsOptional()
   @IsEnum(LeadImportAllocationMode)
@@ -36,8 +37,9 @@ export class ImportLeadsDto {
     required: false,
     type: [String],
     description:
-      'The Managers to share the sheet with — required for MANAGERS_AND_TEAMS and MANAGERS_ONLY, not allowed with ' +
-      'ALL_TEAMS. A Manager lists themselves to take a share. Send the field once per id (or as a JSON array).',
+      'The managers (anyone who leads a team, in any team) to share the sheet with — required for MANAGERS_AND_TEAMS ' +
+      'and MANAGERS_ONLY, not allowed with ALL_TEAMS. Uploaders list themselves to take a share. Send the field once ' +
+      'per id (or as a JSON array).',
   })
   @IsOptional()
   @Transform(toIdList)
@@ -51,7 +53,8 @@ export class ImportLeadsDto {
     example: '[{"userId":"…","count":200},{"userId":"…","count":300}]',
     description:
       'Required for CUSTOM, not allowed otherwise: a JSON array saying how many of the sheet’s leads each person ' +
-      'gets. An Admin may name any Manager or team member; a Manager themselves, their own team or another Manager. ' +
+      'gets. An org-wide uploader may name any manager or team member; anyone else themselves, their own team or ' +
+      'another team’s manager. ' +
       'The numbers can’t add up to more than the sheet has rows.',
   })
   @IsOptional()

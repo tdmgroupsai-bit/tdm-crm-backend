@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { UserRole, WhatsAppIntegration, WhatsAppIntegrationStatus } from '@prisma/client';
+import { WhatsAppIntegration, WhatsAppIntegrationStatus } from '@prisma/client';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { EncryptionService } from '../../../common/crypto/encryption.service';
@@ -100,12 +100,13 @@ export class WhatsAppIntegrationService {
     return this.toResponse(integration, true);
   }
 
-  async getForOrg(organizationId: string, role: UserRole) {
+  /** `canSeeCredentials`: the caller manages settings (MD, Directors, system admins). */
+  async getForOrg(organizationId: string, canSeeCredentials: boolean) {
     const integration = await this.prisma.whatsAppIntegration.findUnique({ where: { organizationId } });
     if (!integration) {
       throw new NotFoundException('WhatsApp is not connected for this organization yet');
     }
-    if (role !== UserRole.ADMIN && role !== UserRole.SUPER_ADMIN) {
+    if (!canSeeCredentials) {
       return this.toStatusResponse(integration);
     }
     return this.toResponse(integration, false);
