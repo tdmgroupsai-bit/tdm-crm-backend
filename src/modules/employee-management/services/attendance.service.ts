@@ -4,6 +4,8 @@ import { Attendance, AttendanceMarkedBy, AttendanceStatus, LeaveStatus, Prisma, 
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { leadVisibilityWhere } from '../../../common/utils/lead-scope.util';
+import { isOrgWide } from '../../../common/access/access.util';
+import { HIERARCHY_MEMBERS_WHERE, oversees, TEAM_MEMBER_SELECT, teamMembersWhere } from '../utils/team-scope.util';
 import { BUSINESS_TIMEZONE, businessDateOnly, businessStartOfMonth } from '../../../common/utils/business-date.util';
 import { CheckInDto } from '../dto/check-in.dto';
 import { CheckOutDto } from '../dto/check-out.dto';
@@ -182,11 +184,8 @@ export class AttendanceService {
       throw new NotFoundException('Employee not found');
     }
 
-    const isSelf = employee.id === actor.userId;
-    const isPrivilegedViewer = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
-    const isManagerOfEmployee = actor.role === UserRole.MANAGER && employee.managerId === actor.userId;
-
-    if (!isSelf && !isPrivilegedViewer && !isManagerOfEmployee) {
+    // Yourself, or anyone below you in your team (everyone, for the MD / a system admin).
+    if (employee.id !== actor.userId && !oversees(actor, employee)) {
       throw new ForbiddenException('You do not have permission to view this employee attendance');
     }
 
@@ -194,15 +193,13 @@ export class AttendanceService {
   }
 
   async getTeamAttendanceForDate(actor: AuthenticatedUser, dateStr?: string) {
-    if (actor.role !== UserRole.MANAGER) {
-      throw new ForbiddenException('Only Managers can request team attendance');
-    }
-
     const date = startOfDay(dateStr ?? new Date());
     const isToday = date.getTime() === startOfDay().getTime();
 
+    // Everyone below the actor, at any depth — not just their direct reports.
     const directReports = await this.prisma.user.findMany({
-      where: { organizationId: actor.organizationId, managerId: actor.userId, isActive: true },
+      where: { organizationId: actor.organizationId, isActive: true, isDeleted: false, ...teamMembersWhere(actor) },
+      select: TEAM_MEMBER_SELECT,
       orderBy: { firstName: 'asc' },
     });
 
@@ -218,6 +215,8 @@ export class AttendanceService {
         userId: member.id,
         fullName: `${member.firstName} ${member.lastName}`,
         role: member.role,
+        designationName: member.designation?.name ?? null,
+        managerId: member.managerId,
         status: record?.status ?? (isToday ? null : AttendanceStatus.ABSENT),
         checkInAt: record?.checkInAt ?? null,
         checkOutAt: record?.checkOutAt ?? null,
@@ -230,26 +229,22 @@ export class AttendanceService {
   }
 
   /**
-   * Org-wide attendance for a single day, for Admin/Super Admin oversight —
-   * every active Manager/Presales/Postsales/Agent, not just the caller's
-   * direct reports (Admins never check in themselves, so they're excluded
-   * from the list rather than showing up as permanently "not checked in").
+   * Org-wide attendance for a single day, for MD / system-admin oversight —
+   * everyone in the sales hierarchy, not just the caller's team (the MD never
+   * checks in, so they're excluded rather than showing up as permanently
+   * "not checked in").
    */
   async getOrgAttendanceForDate(actor: AuthenticatedUser, dateStr?: string) {
-    if (!([UserRole.ADMIN, UserRole.SUPER_ADMIN] as UserRole[]).includes(actor.role)) {
-      throw new ForbiddenException('Only Admins can request org-wide attendance');
+    if (!isOrgWide(actor)) {
+      throw new ForbiddenException('Only the Managing Director or a system admin can request org-wide attendance');
     }
 
     const date = startOfDay(dateStr ?? new Date());
     const isToday = date.getTime() === startOfDay().getTime();
 
     const orgMembers = await this.prisma.user.findMany({
-      where: {
-        organizationId: actor.organizationId,
-        isActive: true,
-        isDeleted: false,
-        role: { in: [UserRole.MANAGER, UserRole.PRESALES, UserRole.POSTSALES, UserRole.AGENT] },
-      },
+      where: { organizationId: actor.organizationId, isActive: true, isDeleted: false, ...HIERARCHY_MEMBERS_WHERE },
+      select: TEAM_MEMBER_SELECT,
       orderBy: [{ managerId: 'asc' }, { firstName: 'asc' }],
     });
 
@@ -265,6 +260,7 @@ export class AttendanceService {
         userId: member.id,
         fullName: `${member.firstName} ${member.lastName}`,
         role: member.role,
+        designationName: member.designation?.name ?? null,
         managerId: member.managerId,
         status: record?.status ?? (isToday ? null : AttendanceStatus.ABSENT),
         checkInAt: record?.checkInAt ?? null,

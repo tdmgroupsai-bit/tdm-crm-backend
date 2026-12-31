@@ -2,7 +2,6 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import {
   Lead,
   Prisma,
-  UserRole,
   WhatsAppIntegration,
   WhatsAppIntegrationStatus,
   WhatsAppMessageDirection,
@@ -11,7 +10,7 @@ import {
 import { PrismaService } from '../../../prisma/prisma.service';
 import { EncryptionService } from '../../../common/crypto/encryption.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
-import { leadVisibilityWhere } from '../../../common/utils/lead-scope.util';
+import { hasFullLeadAccess, leadVisibilityWhere } from '../../../common/utils/lead-scope.util';
 import { MetaApiError, MetaWhatsAppClientService } from './meta-whatsapp-client.service';
 import { uploadedFileName } from '../../../common/utils/upload.util';
 import { toWhatsAppNumber } from '../utils/whatsapp-phone.util';
@@ -409,21 +408,24 @@ export class WhatsAppMessagingService {
     return new Date(lastInbound.waTimestamp.getTime() + SERVICE_WINDOW_MS);
   }
 
-  /** Same access rule as lead status changes: the assignee, their manager, or an org admin/super admin. */
+  /**
+   * Same access rule as working on the lead: held by the actor or anyone
+   * below them, a lead they collaborate on, or any lead for the MD / a
+   * system admin.
+   */
   private async getAccessibleLead(actor: AuthenticatedUser, leadId: string): Promise<Lead> {
     const lead = await this.prisma.lead.findUnique({
       where: { id: leadId },
-      include: { assignedTo: { select: { id: true, managerId: true } } },
+      include: {
+        assignedTo: { select: { id: true, managerId: true } },
+        collaborators: { select: { userId: true } },
+      },
     });
     if (!lead || lead.organizationId !== actor.organizationId) {
       throw new NotFoundException('Lead not found');
     }
 
-    const isOwnLead = lead.assignedToId === actor.userId;
-    const isManagerOfAssignee = actor.role === UserRole.MANAGER && lead.assignedTo?.managerId === actor.userId;
-    const isPrivileged = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
-
-    if (!isOwnLead && !isManagerOfAssignee && !isPrivileged) {
+    if (!hasFullLeadAccess(actor, lead)) {
       throw new ForbiddenException("You do not have permission to view this lead's WhatsApp conversation");
     }
 

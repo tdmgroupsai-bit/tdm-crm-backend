@@ -140,7 +140,7 @@ export class LeadDedupService {
         });
         if (!stillActive) assignedToId = null;
       }
-      // A hot platform lead reopens with a Manager, like when it first came in.
+      // A reopened lead goes back into the rotation for its channel, like when it first came in.
       assignedToId ??= await this.allocationService.selectAssigneeForChannel(
         existing.organizationId,
         existing.intakeChannel,

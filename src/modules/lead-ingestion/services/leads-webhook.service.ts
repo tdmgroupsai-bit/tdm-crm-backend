@@ -185,11 +185,10 @@ export class LeadsWebhookService {
     const project = await this.projectMatcher.matchPlatformLead(integration.organizationId, payload);
     const projectId = project?.id;
 
-    // A lead from a portal/ad platform is a hot lead: it goes straight to a
-    // Manager, who handles its follow-up themselves instead of passing it to
-    // presales — one of its project's Managers when the organization routes
-    // platform leads project-wise, otherwise round robin across all of them.
-    const allocation = await this.allocationService.allocateToManager(
+    // A lead from a portal/ad platform is a hot lead. It rotates like every
+    // other lead — among its project's team when the organization routes
+    // platform leads project-wise, otherwise across everyone who receives leads.
+    const allocation = await this.allocationService.allocate(
       integration.organizationId,
       projectId ?? null,
       LeadIntakeChannel.PLATFORM,
@@ -231,7 +230,7 @@ export class LeadsWebhookService {
         type: LeadActivityType.CREATED,
         description: `Hot lead ingested via webhook from ${formatSourceLabel(source)}${
           source !== integration.platform ? ` (through the ${formatSourceLabel(integration.platform)} integration)` : ''
-        }${project ? ` for project ${project.name}` : ''}${assignedToId ? ' and auto-assigned to a manager' : ''}`,
+        }${project ? ` for project ${project.name}` : ''}${assignedToId ? ' and auto-assigned' : ''}`,
         metadata: {
           assignedToId,
           source,

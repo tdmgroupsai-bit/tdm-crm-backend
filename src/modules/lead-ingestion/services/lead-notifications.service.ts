@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Lead, LeadImportAllocationMode, LeadIntakeChannel, NotificationType, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { formatLeadNumber } from './lead-dedup.service';
-
+import { isOrgWidePerson, ORG_WIDE_PEOPLE } from '../utils/lead-team.util';
 
 export interface LeadAssignmentContext {
   /** How the lead reached them, e.g. "auto-assigned from Magic Bricks" or "assigned by a@b.com". */
@@ -26,7 +26,8 @@ export interface BulkAllocationRow {
 
 export interface BulkUploadSummary {
   organizationId: string;
-  uploader: { id: string; name: string; role: UserRole };
+  /** `title`: their designation, e.g. "Regional Sales Head" — the role is used when it's missing. */
+  uploader: { id: string; name: string; role: UserRole; title?: string };
   allocationMode: LeadImportAllocationMode;
   /** The Managers picked to share the upload — empty when it went to every team. */
   managerNames: string[];
@@ -40,6 +41,8 @@ export interface LeadChangeActor {
   id: string;
   name: string;
   role: UserRole;
+  /** Their designation, e.g. "Senior Relationship Manager" — the role is used when it's missing. */
+  title?: string | null;
 }
 
 /** One edited field: "Phone: 98123 45678 → 98123 00000". */
@@ -68,7 +71,7 @@ export interface BulkDeletionSummary {
   context: string | null;
   /** A few of the deleted leads' names, for the message. */
   sampleNames: string[];
-  /** Whoever held the deleted leads, and their Managers — they hear about it too. */
+  /** Whoever held the deleted leads — they and everyone above them hear about it too. */
   affectedUserIds: (string | null | undefined)[];
 }
 
@@ -96,24 +99,31 @@ function roleLabel(role: UserRole): string {
   return role.charAt(0) + role.slice(1).toLowerCase();
 }
 
+function actorLabel(actor: LeadChangeActor): string {
+  return `${actor.title || roleLabel(actor.role)} ${actor.name}`;
+}
+
+const ids = (list: (string | null | undefined)[]) => [...new Set(list.filter((id): id is string => !!id))];
+
 /** Keeps a long change list readable in the bell and in a device notification. */
 function truncate(text: string, max = 600): string {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
 
 /**
- * In-app notifications for the lead pipeline:
- *  - LEAD_CAPTURED: every active Admin in the org, plus the Manager whose
- *    team the lead went to, whenever a new lead is saved from any channel
- *    (portal webhook, WhatsApp, manual entry) — other Managers never hear
- *    about leads outside their team
- *  - LEAD_ASSIGNED: the team member a lead is allocated to — auto-allocation
- *    on capture, a manual (re)assignment, or a lost-lead reshuffle
+ * In-app notifications for the lead pipeline. "Oversight" is the org-wide
+ * people (the MD, system admins, Admins) plus, for a lead someone holds, every
+ * senior above that person — nobody else hears about leads outside their team.
+ *  - LEAD_CAPTURED: oversight, whenever a new lead is saved from any channel
+ *    (portal webhook, WhatsApp, manual entry); an unassigned lead only
+ *    reaches the org-wide people
+ *  - LEAD_ASSIGNED: the person a lead is allocated to — auto-allocation on
+ *    capture, a manual (re)assignment, or a lost-lead reshuffle
  *  - an Excel upload sends one summary per person instead of one per lead
  *    (see notifyBulkUpload)
- *  - LEAD_UPDATED / LEAD_DELETED: the org's Admins (plus the lead's assignee
- *    and their Manager) when someone edits or deletes a lead, with what
- *    changed or what was removed
+ *  - LEAD_UPDATED / LEAD_DELETED: oversight plus the lead's assignee when
+ *    someone edits or deletes a lead, with what changed or what was removed
+ *  - GENERIC: someone added as a collaborator on a lead
  *
  * Best-effort on purpose: the lead is already saved when these run, so a
  * failure is logged, not thrown — a portal webhook must not 500 (and be
@@ -128,8 +138,8 @@ export class LeadNotificationsService {
   /**
    * @param channel Where the lead came from, e.g. "Magic Bricks" or "manual entry by a@b.com".
    * @param capturedById Whoever keyed the lead in by hand — they already know about it.
-   * @param actionNeeded Something only an Admin can sort out for this lead (e.g. its project has no
-   *   team yet) — added to the Admins' notification, which is then titled as needing action.
+   * @param actionNeeded Something only the org-wide people can sort out for this lead (e.g. its project
+   *   has no team yet) — added to their notification, which is then titled as needing action.
    */
   async notifyCaptured(
     lead: Lead,
@@ -141,25 +151,12 @@ export class LeadNotificationsService {
       const assignee = lead.assignedToId
         ? await this.prisma.user.findUnique({
             where: { id: lead.assignedToId },
-            select: { firstName: true, lastName: true, managerId: true },
+            select: { firstName: true, lastName: true },
           })
         : null;
 
-      const recipients = await this.prisma.user.findMany({
-        where: {
-          organizationId: lead.organizationId,
-          // Admins oversee every lead; a Manager only the ones their team got.
-          OR: [
-            { role: UserRole.ADMIN },
-            ...(assignee?.managerId ? [{ id: assignee.managerId, role: UserRole.MANAGER }] : []),
-          ],
-          isActive: true,
-          isDeleted: false,
-          // The assignee gets the more specific LEAD_ASSIGNED instead.
-          id: { notIn: [capturedById, lead.assignedToId].filter((id): id is string => !!id) },
-        },
-        select: { id: true, role: true },
-      });
+      // The assignee gets the more specific LEAD_ASSIGNED instead.
+      const recipients = await this.oversight(lead.organizationId, [lead.assignedToId], [capturedById, lead.assignedToId]);
       if (recipients.length === 0) return;
 
       const isHot = lead.intakeChannel === LeadIntakeChannel.PLATFORM;
@@ -169,8 +166,8 @@ export class LeadNotificationsService {
       }.`;
 
       await this.prisma.notification.createMany({
-        data: recipients.map(({ id, role }) => {
-          const needsAction = !!actionNeeded && role === UserRole.ADMIN;
+        data: recipients.map(({ id, orgWide }) => {
+          const needsAction = !!actionNeeded && orgWide;
           return {
             organizationId: lead.organizationId,
             userId: id,
@@ -209,21 +206,13 @@ export class LeadNotificationsService {
   }
 
   /**
-   * A lead's details were edited: the org's Admins hear exactly what
-   * changed, as do the lead's assignee and their Manager — whoever made the
-   * edit is left out.
+   * A lead's details were edited: oversight hears exactly what changed, as
+   * does the lead's assignee — whoever made the edit is left out.
    */
-  async notifyDetailsUpdated(
-    lead: Lead & { assignedTo?: { managerId: string | null } | null },
-    actor: LeadChangeActor,
-    changes: LeadFieldChange[],
-  ): Promise<void> {
+  async notifyDetailsUpdated(lead: Lead, actor: LeadChangeActor, changes: LeadFieldChange[]): Promise<void> {
     if (changes.length === 0) return;
     try {
-      const recipients = await this.oversightRecipients(lead.organizationId, actor.id, [
-        lead.assignedToId,
-        lead.assignedTo?.managerId,
-      ]);
+      const recipients = await this.oversightIds(lead.organizationId, [lead.assignedToId], actor.id);
       if (recipients.length === 0) return;
 
       const summary = changes.map((c) => `${c.label}: ${c.from} → ${c.to}`).join('; ');
@@ -232,7 +221,7 @@ export class LeadNotificationsService {
           organizationId: lead.organizationId,
           userId,
           type: NotificationType.LEAD_UPDATED,
-          title: `Lead edited by ${roleLabel(actor.role)} ${actor.name}: ${lead.fullName}`,
+          title: `Lead edited by ${actorLabel(actor)}: ${lead.fullName}`,
           message: truncate(`${formatLeadNumber(lead.leadNumber)} — ${summary}.`),
           leadId: lead.id,
         })),
@@ -243,16 +232,13 @@ export class LeadNotificationsService {
   }
 
   /**
-   * A lead was deleted: the org's Admins (plus its assignee and their
-   * Manager) get a snapshot of what was removed, since the lead itself —
-   * and its timeline — no longer exist to look at.
+   * A lead was deleted: oversight (plus its assignee) gets a snapshot of what
+   * was removed, since the lead itself — and its timeline — no longer exist
+   * to look at.
    */
   async notifyDeleted(snapshot: DeletedLeadSnapshot, actor: LeadChangeActor): Promise<void> {
     try {
-      const recipients = await this.oversightRecipients(snapshot.organizationId, actor.id, [
-        snapshot.assignedToId,
-        snapshot.assigneeManagerId,
-      ]);
+      const recipients = await this.oversightIds(snapshot.organizationId, [snapshot.assignedToId], actor.id);
       if (recipients.length === 0) return;
 
       const details = [
@@ -269,7 +255,7 @@ export class LeadNotificationsService {
           organizationId: snapshot.organizationId,
           userId,
           type: NotificationType.LEAD_DELETED,
-          title: `Lead deleted by ${roleLabel(actor.role)} ${actor.name}: ${snapshot.fullName}`,
+          title: `Lead deleted by ${actorLabel(actor)}: ${snapshot.fullName}`,
           message: truncate(`${formatLeadNumber(snapshot.leadNumber)} — ${details.join(', ')}.`),
         })),
       });
@@ -297,14 +283,14 @@ export class LeadNotificationsService {
   }
 
   /**
-   * One summary per person when several leads are deleted at once: the
-   * org's Admins plus whoever held the leads and their Managers — the
+   * One summary per person when several leads are deleted at once:
+   * oversight of every lead's holder, plus the holders themselves — the
    * person who deleted them is left out.
    */
   async notifyBulkDeleted(summary: BulkDeletionSummary, actor: LeadChangeActor): Promise<void> {
     if (summary.count === 0) return;
     try {
-      const recipients = await this.oversightRecipients(summary.organizationId, actor.id, summary.affectedUserIds);
+      const recipients = await this.oversightIds(summary.organizationId, summary.affectedUserIds, actor.id);
       if (recipients.length === 0) return;
 
       const more = summary.count - summary.sampleNames.length;
@@ -314,7 +300,7 @@ export class LeadNotificationsService {
           organizationId: summary.organizationId,
           userId,
           type: NotificationType.LEAD_DELETED,
-          title: `${plural(summary.count, 'lead')} deleted by ${roleLabel(actor.role)} ${actor.name}`,
+          title: `${plural(summary.count, 'lead')} deleted by ${actorLabel(actor)}`,
           message: truncate(`${summary.context ? `${summary.context[0].toUpperCase()}${summary.context.slice(1)}: ` : ''}${names}.`),
         })),
       });
@@ -323,32 +309,84 @@ export class LeadNotificationsService {
     }
   }
 
-  /** Every active Admin in the org plus the given extra users (if still active), minus `excludeId`. */
-  private async oversightRecipients(
+  /**
+   * Someone was added as a collaborator on a lead: they can now see and work
+   * on it alongside its assignee (who keeps the credit for it).
+   */
+  async notifyCollaboratorAdded(
+    lead: Pick<Lead, 'id' | 'organizationId' | 'leadNumber' | 'fullName'>,
+    collaboratorId: string,
+    actor: LeadChangeActor,
+    note?: string | null,
+  ): Promise<void> {
+    if (collaboratorId === actor.id) return;
+    try {
+      await this.prisma.notification.create({
+        data: {
+          organizationId: lead.organizationId,
+          userId: collaboratorId,
+          type: NotificationType.GENERIC,
+          title: `You were added as a collaborator: ${lead.fullName}`,
+          message: truncate(
+            `${actorLabel(actor)} added you to ${formatLeadNumber(lead.leadNumber)} — you can now see and work on it with its assignee${
+              note ? `: "${note}"` : '.'
+            }`,
+          ),
+          leadId: lead.id,
+        },
+      });
+    } catch (error) {
+      this.logger.warn(`Could not send collaborator notification for lead ${lead.id}: ${error}`);
+    }
+  }
+
+  /**
+   * Oversight for leads held by `holderIds`: the org-wide people, plus each
+   * holder and everyone above them in the reporting tree — active users
+   * only, minus `excludeIds`. With no holders, just the org-wide people.
+   */
+  private async oversight(
     organizationId: string,
-    excludeId: string,
-    extraIds: (string | null | undefined)[],
-  ): Promise<string[]> {
-    const extras = extraIds.filter((id): id is string => !!id);
+    holderIds: (string | null | undefined)[],
+    excludeIds: (string | null | undefined)[],
+  ): Promise<{ id: string; orgWide: boolean }[]> {
+    const holders = ids(holderIds);
+    const excluded = ids(excludeIds);
+    const seniors = holders.length
+      ? await this.prisma.userHierarchy.findMany({
+          where: { descendantId: { in: holders }, depth: { gt: 0 } },
+          select: { ancestorId: true },
+        })
+      : [];
+    const chain = ids([...holders, ...seniors.map((s) => s.ancestorId)]);
+
     const users = await this.prisma.user.findMany({
       where: {
         organizationId,
         isActive: true,
         isDeleted: false,
-        id: { not: excludeId },
-        OR: [{ role: UserRole.ADMIN }, ...(extras.length ? [{ id: { in: extras } }] : [])],
+        ...(excluded.length ? { id: { notIn: excluded } } : {}),
+        OR: [...ORG_WIDE_PEOPLE, ...(chain.length ? [{ id: { in: chain } }] : [])],
       },
-      select: { id: true },
+      select: { id: true, role: true, isSystemAdmin: true, designation: { select: { code: true } } },
     });
-    return users.map((u) => u.id);
+    return users.map((u) => ({ id: u.id, orgWide: isOrgWidePerson(u) }));
+  }
+
+  private async oversightIds(
+    organizationId: string,
+    holderIds: (string | null | undefined)[],
+    excludeId: string,
+  ): Promise<string[]> {
+    return (await this.oversight(organizationId, holderIds, [excludeId])).map((u) => u.id);
   }
 
   /**
    * One summary per person for an Excel upload, rather than one
    * notification per lead: everyone who received leads hears how many they
-   * got, each Manager how many went to their team members, and the Admins
-   * (other than the uploader) that the upload happened. The uploader already
-   * saw all of this on their own screen, so they get nothing.
+   * got, each manager how many went to their team members, and the org-wide
+   * people (other than the uploader) that the upload happened. The uploader
+   * already saw all of this on their own screen, so they get nothing.
    */
   async notifyBulkUpload({
     organizationId,
@@ -360,7 +398,7 @@ export class LeadNotificationsService {
     allocation,
   }: BulkUploadSummary): Promise<void> {
     if (createdCount === 0) return;
-    const uploaderRole = uploader.role === UserRole.MANAGER ? 'Manager' : 'Admin';
+    const uploaderRole = uploader.title || (uploader.role === UserRole.MANAGER ? 'Manager' : 'Admin');
     const providedBy = `Provided by ${uploaderRole} ${uploader.name} via Excel upload (${fileName})`;
 
     try {
@@ -396,13 +434,13 @@ export class LeadNotificationsService {
       }
 
       const admins = await this.prisma.user.findMany({
-        where: { organizationId, role: UserRole.ADMIN, isActive: true, isDeleted: false, id: { not: uploader.id } },
+        where: { organizationId, isActive: true, isDeleted: false, id: { not: uploader.id }, OR: ORG_WIDE_PEOPLE },
         select: { id: true },
       });
       const assigned = allocation.reduce((sum, r) => sum + r.count, 0);
       const teamCount = new Set(allocation.map((r) => r.managerId)).size;
       const sharedAcross = {
-        ALL_TEAMS: plural(teamCount, 'presales team'),
+        ALL_TEAMS: `${allocation.length} ${allocation.length === 1 ? 'person' : 'people'}`,
         MANAGERS_AND_TEAMS: plural(teamCount, 'team'),
         MANAGERS_ONLY: plural(teamCount, 'manager'),
         CUSTOM: `${allocation.length} ${allocation.length === 1 ? 'person' : 'people'} as a custom split`,

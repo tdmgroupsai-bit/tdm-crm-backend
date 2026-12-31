@@ -8,6 +8,8 @@ import { EmailDeliveryStatus } from '../../mail/mail.service';
 import { EmailChangeService } from '../../verification/email-change.service';
 import { AttendanceService } from './attendance.service';
 import { TargetsService } from './targets.service';
+import { hasPermission } from '../../../common/access/access.util';
+import { HIERARCHY_MEMBERS_WHERE, oversees, teamMembersWhere } from '../utils/team-scope.util';
 import { UpdateProfileDto, UpdateEmployeeCodeDto, ChangeEmailDto, ChangePasswordDto } from '../dto/update-profile.dto';
 
 const SALT_ROUNDS = 12;
@@ -25,8 +27,20 @@ interface TeamMemberSummary {
   userId: string;
   fullName: string;
   role: UserRole;
+  managerId: string | null;
+  designationName: string | null;
   activeLeadCount: number;
 }
+
+/** Who appears in team summaries and rollups. */
+const TEAM_MEMBER_FIELDS = {
+  id: true,
+  firstName: true,
+  lastName: true,
+  role: true,
+  managerId: true,
+  designation: { select: { code: true, name: true, level: true } },
+} as const;
 
 interface EmployeeProfile {
   userId: string;
@@ -69,11 +83,8 @@ export class EmployeesService {
       throw new NotFoundException('Employee not found');
     }
 
-    const isSelf = employee.id === actor.userId;
-const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
-    const isManagerOfEmployee = actor.role === UserRole.MANAGER && employee.managerId === actor.userId;
-
-    if (!isSelf && !isPrivilegedViewer && !isManagerOfEmployee) {
+    // Yourself, anyone below you in the reporting tree, or anyone for the MD / a system admin.
+    if (employee.id !== actor.userId && !oversees(actor, employee)) {
       throw new ForbiddenException('You do not have permission to view this employee summary');
     }
 
@@ -98,35 +109,48 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
     };
   }
 
+  /**
+   * Active lead workload for everyone below the caller at any depth (the
+   * whole hierarchy for the MD / a system admin). Empty for someone with
+   * nobody under them.
+   */
   async getTeamSummary(actor: AuthenticatedUser): Promise<TeamMemberSummary[]> {
-    if (actor.role !== UserRole.MANAGER) {
-      throw new ForbiddenException('Only Managers can request a team summary');
-    }
-
-    const directReports = await this.prisma.user.findMany({
-      where: { organizationId: actor.organizationId, managerId: actor.userId, isActive: true },
+    const members = await this.teamMembers(actor);
+    const counts = await this.prisma.lead.groupBy({
+      by: ['assignedToId'],
+      where: {
+        organizationId: actor.organizationId,
+        assignedToId: { in: members.map((m) => m.id) },
+        status: { in: [LeadStatus.ASSIGNED, LeadStatus.IN_PROGRESS] },
+      },
+      _count: { _all: true },
     });
+    const countByUser = new Map(
+      (counts as { assignedToId: string | null; _count: { _all: number } }[]).map((c) => [c.assignedToId, c._count._all]),
+    );
 
-    const results: TeamMemberSummary[] = [];
+    return members.map((member) => ({
+      userId: member.id,
+      fullName: `${member.firstName} ${member.lastName}`,
+      role: member.role,
+      managerId: member.managerId,
+      designationName: member.designation?.name ?? null,
+      activeLeadCount: countByUser.get(member.id) ?? 0,
+    }));
+  }
 
-    for (const member of directReports) {
-      const activeLeadCount = await this.prisma.lead.count({
-        where: {
-          organizationId: actor.organizationId,
-          assignedToId: member.id,
-          status: { in: [LeadStatus.ASSIGNED, LeadStatus.IN_PROGRESS] },
-        },
-      });
-
-      results.push({
-        userId: member.id,
-        fullName: `${member.firstName} ${member.lastName}`,
-        role: member.role,
-        activeLeadCount,
-      });
-    }
-
-    return results;
+  /** Active people below the caller (whole hierarchy for org-wide callers), MD and admins excluded. */
+  private teamMembers(actor: AuthenticatedUser) {
+    return this.prisma.user.findMany({
+      where: {
+        organizationId: actor.organizationId,
+        isActive: true,
+        isDeleted: false,
+        AND: [teamMembersWhere(actor), HIERARCHY_MEMBERS_WHERE],
+      },
+      select: TEAM_MEMBER_FIELDS,
+      orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }],
+    });
   }
 
   async getProfile(actor: AuthenticatedUser, employeeId: string): Promise<EmployeeProfile> {
@@ -138,11 +162,7 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
       throw new NotFoundException('Employee not found');
     }
 
-    const isSelf = employee.id === actor.userId;
-    const isPrivilegedViewer = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
-    const isManagerOfEmployee = actor.role === UserRole.MANAGER && employee.managerId === actor.userId;
-
-    if (!isSelf && !isPrivilegedViewer && !isManagerOfEmployee) {
+    if (employee.id !== actor.userId && !oversees(actor, employee)) {
       throw new ForbiddenException('You do not have permission to view this employee profile');
     }
 
@@ -371,22 +391,18 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
     return { success: true };
   }
 
+  /** Needs `users.manage`, for someone strictly below the caller (anyone for the MD / a system admin). */
   async setEmployeeCode(actor: AuthenticatedUser, employeeId: string, dto: UpdateEmployeeCodeDto): Promise<EmployeeProfile> {
-    const isPrivileged = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
+    if (!hasPermission(actor, 'users.manage')) {
+      throw new ForbiddenException("You don't have permission to set employee codes");
+    }
 
     const employee = await this.prisma.user.findFirst({
-      where: {
-        id: employeeId,
-        organizationId: actor.organizationId,
-        ...(isPrivileged ? {} : { managerId: actor.userId }),
-      },
+      where: { id: employeeId, organizationId: actor.organizationId },
     });
 
-    if (!employee) {
-      if (!isPrivileged && actor.role !== UserRole.MANAGER) {
-        throw new ForbiddenException('Only Managers or Admins can set an employee code');
-      }
-      throw new NotFoundException('Employee not found under your management');
+    if (!employee || !oversees(actor, employee)) {
+      throw new NotFoundException('Employee not found in your team');
     }
 
     const clash = await this.prisma.user.findFirst({
@@ -402,44 +418,49 @@ const isPrivilegedViewer: boolean = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as U
   }
 
   /**
-   * Single combined view for a Manager: today's attendance status, active
-   * lead snapshot, and current-month target progress per direct report —
-   * so a Manager doesn't have to open three separate screens per person.
+   * Single combined view of the caller's team (everyone below them at any
+   * depth; the whole hierarchy for the MD / a system admin): today's
+   * attendance status, active lead snapshot, and running target progress per
+   * person — so a senior doesn't have to open three screens per person.
    */
   async getTeamRollup(actor: AuthenticatedUser) {
-    if (actor.role !== UserRole.MANAGER) {
-      throw new ForbiddenException('Only Managers can request a team rollup');
-    }
-
-    const [attendanceToday, directReports] = await Promise.all([
+    const [attendanceToday, members] = await Promise.all([
       this.attendanceService.getTeamAttendanceForDate(actor),
-      this.prisma.user.findMany({
-        where: { organizationId: actor.organizationId, managerId: actor.userId, isActive: true },
-      }),
+      this.teamMembers(actor),
     ]);
 
     const attendanceByUser = new Map(attendanceToday.map((a) => [a.userId, a]));
-    const targetsByUser = await this.targetsService.listRunningToday(
-      actor.organizationId,
-      directReports.map((m) => m.id),
-    );
+    const memberIds = members.map((m) => m.id);
+    const [targetsByUser, leadCounts] = await Promise.all([
+      this.targetsService.listRunningToday(actor.organizationId, memberIds),
+      this.prisma.lead.groupBy({
+        by: ['assignedToId', 'status'],
+        where: { assignedToId: { in: memberIds }, organizationId: actor.organizationId },
+        _count: { _all: true },
+      }),
+    ]);
+    const breakdownByUser = new Map<string, Record<LeadStatus, number>>();
+    for (const row of leadCounts as { assignedToId: string | null; status: LeadStatus; _count: { _all: number } }[]) {
+      if (!row.assignedToId) continue;
+      const breakdown =
+        breakdownByUser.get(row.assignedToId) ??
+        (Object.fromEntries(ALL_STATUSES.map((st) => [st, 0])) as Record<LeadStatus, number>);
+      breakdown[row.status] = row._count._all;
+      breakdownByUser.set(row.assignedToId, breakdown);
+    }
 
     const rollup = [];
-    for (const member of directReports) {
-      const leadsByStatus = await this.prisma.lead.groupBy({
-        by: ['status'],
-        where: { assignedToId: member.id, organizationId: actor.organizationId },
-        _count: { _all: true },
-      });
-      const statusBreakdown = Object.fromEntries(ALL_STATUSES.map((s) => [s, 0])) as Record<LeadStatus, number>;
-      for (const row of leadsByStatus as { status: LeadStatus; _count: { _all: number } }[]) {
-        statusBreakdown[row.status] = row._count._all;
-      }
+    for (const member of members) {
+      const statusBreakdown =
+        breakdownByUser.get(member.id) ??
+        (Object.fromEntries(ALL_STATUSES.map((st) => [st, 0])) as Record<LeadStatus, number>);
 
       rollup.push({
         userId: member.id,
         fullName: `${member.firstName} ${member.lastName}`,
         role: member.role,
+        managerId: member.managerId,
+        designationName: member.designation?.name ?? null,
         attendanceToday: attendanceByUser.get(member.id)?.status ?? null,
         leadSnapshot: {
           inProgress: statusBreakdown[LeadStatus.IN_PROGRESS],

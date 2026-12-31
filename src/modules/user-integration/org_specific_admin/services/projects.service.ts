@@ -11,6 +11,7 @@ import { randomUUID } from 'crypto';
 import { PlotSizeMode, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
+import { hasPermission, isInActorTeam } from '../../../../common/access/access.util';
 import { uploadedFileName } from '../../../../common/utils/upload.util';
 import { toTitleCase } from '../../../../common/utils/text.util';
 import { CreateProjectDto } from '../dto/create-project.dto';
@@ -57,10 +58,22 @@ export class ProjectsService implements OnApplicationBootstrap {
     private readonly brochureStorage: BrochureStorageService,
   ) {}
 
+  /** Project writes and project teams: `projects.manage` (MD, Directors, system admins). */
   private assertAdmin(actor: AuthenticatedUser) {
-    if (actor.role !== UserRole.ADMIN) {
-      throw new ForbiddenException('Only an Admin can manage projects');
+    if (actor.access ? !hasPermission(actor, 'projects.manage') : actor.role !== UserRole.ADMIN) {
+      throw new ForbiddenException('Your designation does not allow you to manage projects');
     }
+  }
+
+  /** Seeing a project's team: anyone who manages projects or has a team. */
+  private assertCanViewTeam(actor: AuthenticatedUser) {
+    if (actor.access) {
+      if (!hasPermission(actor, 'projects.manage') && !hasPermission(actor, 'team.view')) {
+        throw new ForbiddenException("You don't have access to project teams");
+      }
+      return;
+    }
+    this.assertAdmin(actor);
   }
 
   private async getOrgScopedProject(actor: AuthenticatedUser, id: string) {
@@ -358,7 +371,9 @@ export class ProjectsService implements OnApplicationBootstrap {
       !manager ||
       manager.isDeleted ||
       manager.organizationId !== actor.organizationId ||
-      manager.role !== UserRole.MANAGER
+      manager.role !== UserRole.MANAGER ||
+      // A Director assigns people from their own part of the tree; the MD / a system admin anyone.
+      !isInActorTeam(actor, manager.id)
     ) {
       throw new NotFoundException('Manager not found in your organization');
     }
@@ -380,7 +395,7 @@ export class ProjectsService implements OnApplicationBootstrap {
   }
 
   async listManagers(actor: AuthenticatedUser, projectId: string) {
-    this.assertAdmin(actor);
+    this.assertCanViewTeam(actor);
     await this.getOrgScopedProject(actor, projectId);
 
     // project_managers also holds team members a Manager has categorized

@@ -3,9 +3,8 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { SessionOnly } from '../../../common/auth/session-only.decorator';
 import { RolesGuard } from '../../../common/guards/roles.guard';
-import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/access/require-permission.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
-import { UserRole } from '@prisma/client';
 import { EmployeesService } from '../services/employees.service';
 import { UpdateProfileDto, UpdateEmployeeCodeDto, ChangeEmailDto, ChangePasswordDto } from '../dto/update-profile.dto';
 
@@ -17,15 +16,15 @@ export class EmployeesController {
   constructor(private readonly employeesService: EmployeesService) {}
 
   @Get('team-summary')
-  @Roles(UserRole.MANAGER)
-  @ApiOperation({ summary: "Manager's view of their direct team's active lead workload" })
+  @ApiOperation({ summary: "Active lead workload of everyone below the caller (whole hierarchy for the MD / a system admin)" })
   getTeamSummary(@CurrentUser() actor: AuthenticatedUser) {
     return this.employeesService.getTeamSummary(actor);
   }
 
   @Get('team-rollup')
-  @Roles(UserRole.MANAGER)
-  @ApiOperation({ summary: "Manager's single-view rollup: today's attendance + lead snapshot + target progress per team member" })
+  @ApiOperation({
+    summary: "Team rollup for everyone below the caller: today's attendance + lead snapshot + target progress per person",
+  })
   getTeamRollup(@CurrentUser() actor: AuthenticatedUser) {
     return this.employeesService.getTeamRollup(actor);
   }
@@ -74,8 +73,8 @@ export class EmployeesController {
   }
 
   @Patch(':id/employee-code')
-  @Roles(UserRole.MANAGER, UserRole.ADMIN, UserRole.SUPER_ADMIN)
-  @ApiOperation({ summary: 'Assign a human-readable employee code (Manager for their own reports, Admin for anyone in the org)' })
+  @RequirePermission('users.manage')
+  @ApiOperation({ summary: 'Assign a human-readable employee code to someone below the caller (users.manage)' })
   setEmployeeCode(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string, @Body() dto: UpdateEmployeeCodeDto) {
     return this.employeesService.setEmployeeCode(actor, id, dto);
   }

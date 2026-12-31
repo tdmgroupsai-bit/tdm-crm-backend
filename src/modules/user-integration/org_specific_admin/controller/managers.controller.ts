@@ -9,10 +9,8 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../../common/guards/jwt-auth.guard';
-import { RolesGuard } from '../../../../common/guards/roles.guard';
-import { Roles } from '../../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../../common/access/require-permission.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../../../common/decorators/current-user.decorator';
 import { ManagersService } from '../services/managers.service';
 import { CreateManagerDto } from '../dto/create-manager.dto';
@@ -21,20 +19,21 @@ import { DeleteManagerDto } from '../dto/delete-manager.dto';
 
 @ApiTags('managers')
 @ApiBearerAuth('access-token')
-@UseGuards(JwtAuthGuard, RolesGuard)
-@Roles(UserRole.ADMIN)
+// Legacy "Managers" screen — prefer /people. Scoped to the caller's team.
+@UseGuards(JwtAuthGuard)
+@RequirePermission('users.manage')
 @Controller('managers')
 export class ManagersController {
   constructor(private readonly managersService: ManagersService) {}
 
   @Post()
-  @ApiOperation({ summary: 'Create a Manager within the Admin\'s organization' })
+  @ApiOperation({ summary: 'Add an SSH under managerId (someone in your team) or yourself' })
   create(@CurrentUser() actor: AuthenticatedUser, @Body() dto: CreateManagerDto) {
     return this.managersService.createManager(actor, dto);
   }
 
   @Get()
-  @ApiOperation({ summary: 'List all Managers in the Admin\'s organization' })
+  @ApiOperation({ summary: 'List the Managers (Director … RM) below you — the whole org for the MD / a system admin' })
   findAll(@CurrentUser() actor: AuthenticatedUser) {
     return this.managersService.findAll(actor);
   }
@@ -62,18 +61,21 @@ export class ManagersController {
   }
 
   @Patch(':id/deactivate')
+  @RequirePermission('users.move')
   @ApiOperation({ summary: 'Deactivate a Manager account' })
   deactivate(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
     return this.managersService.deactivateManager(actor, id);
   }
 
   @Patch(':id/reactivate')
+  @RequirePermission('users.move')
   @ApiOperation({ summary: 'Reactivate a deactivated Manager account' })
   reactivate(@CurrentUser() actor: AuthenticatedUser, @Param('id') id: string) {
     return this.managersService.reactivateManager(actor, id);
   }
 
   @Delete(':id')
+  @RequirePermission('users.move')
   @ApiOperation({ summary: 'Delete a Manager — their team and open work must be handed over (see GET /users/:id/deletion-impact)' })
   remove(
     @CurrentUser() actor: AuthenticatedUser,

@@ -2,7 +2,9 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import { EmployeeActivity, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
-import { managerLeadScope } from '../../../common/utils/lead-scope.util';
+import { leadVisibilityWhere } from '../../../common/utils/lead-scope.util';
+import { isOrgWide } from '../../../common/access/access.util';
+import { HIERARCHY_MEMBERS_WHERE, oversees, TEAM_MEMBER_SELECT, teamMembersWhere } from '../utils/team-scope.util';
 import {
   businessDateOnly,
   businessDaysBetween,
@@ -37,8 +39,8 @@ export class ActivitiesService {
         where: {
           id: dto.leadId,
           organizationId: actor.organizationId,
-          // A Manager can only log work against their own or their team's leads.
-          ...(actor.role === UserRole.MANAGER ? managerLeadScope(actor.userId) : {}),
+          // Only leads the actor may work on: their team's, or ones they collaborate on.
+          ...leadVisibilityWhere(actor),
         },
       });
       if (!lead) {
@@ -67,11 +69,8 @@ export class ActivitiesService {
       throw new NotFoundException('Employee not found');
     }
 
-    const isSelf = employee.id === actor.userId;
-    const isPrivilegedViewer = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
-    const isManagerOfEmployee = actor.role === UserRole.MANAGER && employee.managerId === actor.userId;
-
-    if (!isSelf && !isPrivilegedViewer && !isManagerOfEmployee) {
+    // Yourself, or anyone below you in your team (everyone, for the MD / a system admin).
+    if (employee.id !== actor.userId && !oversees(actor, employee)) {
       throw new ForbiddenException('You do not have permission to view this employee activity log');
     }
 
@@ -79,30 +78,24 @@ export class ActivitiesService {
   }
 
   async getTeamForDate(actor: AuthenticatedUser, dateStr?: string) {
-    if (actor.role !== UserRole.MANAGER) {
-      throw new ForbiddenException('Only Managers can request team activity');
-    }
-
-    const directReports = await this.prisma.user.findMany({
-      where: { organizationId: actor.organizationId, managerId: actor.userId, isActive: true },
+    // Everyone below the actor, at any depth — not just their direct reports.
+    const team = await this.prisma.user.findMany({
+      where: { organizationId: actor.organizationId, isActive: true, isDeleted: false, ...teamMembersWhere(actor) },
+      select: TEAM_MEMBER_SELECT,
       orderBy: { firstName: 'asc' },
     });
 
-    return this.groupByUser(directReports, dateStr);
+    return this.groupByUser(team, dateStr);
   }
 
   async getOrgForDate(actor: AuthenticatedUser, dateStr?: string) {
-    if (!([UserRole.ADMIN, UserRole.SUPER_ADMIN] as UserRole[]).includes(actor.role)) {
-      throw new ForbiddenException('Only Admins can request org-wide activity');
+    if (!isOrgWide(actor)) {
+      throw new ForbiddenException('Only the Managing Director or a system admin can request org-wide activity');
     }
 
     const orgMembers = await this.prisma.user.findMany({
-      where: {
-        organizationId: actor.organizationId,
-        isActive: true,
-        isDeleted: false,
-        role: { in: [UserRole.MANAGER, UserRole.PRESALES, UserRole.POSTSALES, UserRole.AGENT] },
-      },
+      where: { organizationId: actor.organizationId, isActive: true, isDeleted: false, ...HIERARCHY_MEMBERS_WHERE },
+      select: TEAM_MEMBER_SELECT,
       orderBy: [{ managerId: 'asc' }, { firstName: 'asc' }],
     });
 
@@ -110,7 +103,14 @@ export class ActivitiesService {
   }
 
   private async groupByUser(
-    members: { id: string; firstName: string; lastName: string; role: UserRole; managerId: string | null }[],
+    members: {
+      id: string;
+      firstName: string;
+      lastName: string;
+      role: UserRole;
+      managerId: string | null;
+      designation: { code: string; name: string } | null;
+    }[],
     dateStr?: string,
   ) {
     const date = dateStr ? startOfDay(dateStr) : startOfDay();
@@ -130,6 +130,7 @@ export class ActivitiesService {
       userId: member.id,
       fullName: `${member.firstName} ${member.lastName}`,
       role: member.role,
+      designationName: member.designation?.name ?? null,
       managerId: member.managerId,
       activities: byUserId.get(member.id) ?? [],
     }));
@@ -152,10 +153,7 @@ export class ActivitiesService {
       throw new NotFoundException('Employee not found');
     }
 
-    const isSelf = employee.id === actor.userId;
-    const isPrivilegedViewer = ([UserRole.SUPER_ADMIN, UserRole.ADMIN] as UserRole[]).includes(actor.role);
-    const isManagerOfEmployee = actor.role === UserRole.MANAGER && employee.managerId === actor.userId;
-    if (!isSelf && !isPrivilegedViewer && !isManagerOfEmployee) {
+    if (employee.id !== actor.userId && !oversees(actor, employee)) {
       throw new ForbiddenException('You do not have permission to view this employee report');
     }
 

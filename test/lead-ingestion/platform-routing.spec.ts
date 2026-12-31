@@ -51,7 +51,7 @@ function setup(allocation: { assigneeId: string | null; outcome: string } = { as
   const service = new LeadsWebhookService(
     prisma as never,
     {
-      allocateToManager: async (_org: string, projectId: string | null, channel: string) => {
+      allocate: async (_org: string, projectId: string | null, channel: string) => {
         asked.push({ projectId, channel });
         return allocation;
       },
@@ -111,7 +111,7 @@ describe('routing a platform lead', () => {
     assert.equal(prisma.leads[0].status, 'ASSIGNED');
     assert.deepEqual(asked, [{ projectId: 'gv', channel: 'PLATFORM' }]);
     assert.equal(captured[0].actionNeeded, null);
-    assert.match(prisma.activityLogs[0].description, /for project Green Valley and auto-assigned to a manager/);
+    assert.match(prisma.activityLogs[0].description, /for project Green Valley and auto-assigned$/);
     assert.equal(prisma.activityLogs[0].metadata.projectMatchedBy, 'KEYWORD');
   });
 

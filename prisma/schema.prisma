@@ -222,6 +222,16 @@ enum NotificationType {
   TARGET_MISSED
   // An Admin or Manager sent the employee a warning about a target.
   TARGET_WARNING
+  // Someone added a person to the team — sent to every senior above the new person.
+  USER_ADDED
+  // A designation change or lead takeover is waiting for this user's approval.
+  APPROVAL_REQUESTED
+  // A request this user raised (or is the subject of) was approved or rejected.
+  APPROVAL_DECIDED
+  // A person was moved to another team, deactivated, or had their designation changed.
+  TEAM_CHANGED
+  // A system admin changed something in the organization — sent to the MD.
+  SYSTEM_ADMIN_CHANGE
 }
 
 enum UserAuditAction {
@@ -230,6 +240,42 @@ enum UserAuditAction {
   ADMIN_DEACTIVATED
   ADMIN_REACTIVATED
   PASSWORD_RESET
+  USER_CREATED
+  USER_UPDATED
+  DESIGNATION_CHANGED
+  MANAGER_CHANGED
+  TEAM_MOVED
+  DEACTIVATED_WITH_REASSIGNMENT
+  SYSTEM_ADMIN_GRANTED
+  SYSTEM_ADMIN_REVOKED
+}
+
+// Which territory a designation is placed in when someone is given it:
+// an RSH is given a region, an SSH a segment; everyone else inherits theirs
+// from the person they report to.
+enum DesignationTerritory {
+  NONE
+  REGION
+  SEGMENT
+}
+
+enum ApprovalType {
+  // Promote/demote someone — RSH first, then a Director or the MD.
+  DESIGNATION_CHANGE
+  // An SRM/RM taking a lead from an SE/SSE in their team — the RSH approves.
+  LEAD_TAKEOVER
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum ApprovalDecision {
+  APPROVED
+  REJECTED
 }
 
 enum VerificationTokenType {
@@ -436,6 +482,11 @@ model Organization {
   callLogs           CallLog[]
   siteVisits         LeadSiteVisit[]
 
+  designations     Designation[]
+  regions          Region[]
+  segments         Segment[]
+  approvalRequests ApprovalRequest[]
+
   @@map("organizations")
 }
 
@@ -507,6 +558,34 @@ model User {
   manager       User?   @relation("UserManager", fields: [managerId], references: [id])
   directReports User[]  @relation("UserManager")
 
+  // --- Designation hierarchy (see docs/designations-and-access-plan.md) ---
+  // Rank in the sales hierarchy (MD … SE). Null only for Super Admins and
+  // accounts created before designations existed. `role` above is kept in
+  // step with it as a legacy value (MD/system admin → ADMIN, Director…RM →
+  // MANAGER, SSE/SE → AGENT) so older clients keep working.
+  designationId String?
+  designation   Designation? @relation(fields: [designationId], references: [id])
+  // Set on an RSH (region) / SSH (segment); everyone below inherits them from
+  // the person they report to. Both optional — they can be assigned later.
+  regionId      String?
+  region        Region?      @relation(fields: [regionId], references: [id])
+  segmentId     String?
+  segment       Segment?     @relation(fields: [segmentId], references: [id])
+  // Granted only by the Super Admin: may change anything in the organization
+  // without approval; every change they make notifies the MD.
+  isSystemAdmin Boolean      @default(false)
+  dateOfJoining DateTime?
+
+  hierarchyAncestors   UserHierarchy[] @relation("HierarchyDescendant")
+  hierarchyDescendants UserHierarchy[] @relation("HierarchyAncestor")
+
+  approvalRequestsMade  ApprovalRequest[] @relation("ApprovalRequester")
+  approvalRequestsAbout ApprovalRequest[] @relation("ApprovalSubject")
+  approvalSteps         ApprovalStep[]    @relation("ApprovalApprover")
+
+  leadCollaborations LeadCollaborator[] @relation("LeadCollaboratorUser")
+  collaboratorsAdded LeadCollaborator[] @relation("LeadCollaboratorAddedBy")
+
   refreshTokens            RefreshToken[]
   personalAccessTokens     PersonalAccessToken[]
   assignedLeads            Lead[]                   @relation("LeadAssignee")
@@ -559,7 +638,197 @@ model User {
   @@index([managerId])
   @@index([organizationId, isDeleted])
   @@index([organizationId, role, isActive, isDeleted])
+  @@index([designationId])
+  @@index([regionId])
+  @@index([segmentId])
   @@map("users")
+}
+
+/// A rank in an organization's sales hierarchy. Seeded per organization with
+/// the 8 defaults (MD … SE, see src/common/access/designations.ts); stored as
+/// rows rather than an enum so other organizations can define their own.
+model Designation {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  code  String // "MD", "DIRECTOR", "RSH", "SSH", "SRM", "RM", "SSE", "SE"
+  name  String
+  // 1 = most senior. A person's manager must have a lower level than them.
+  level Int
+
+  territory     DesignationTerritory @default(NONE)
+  // In the round-robin pool for new leads.
+  receivesLeads Boolean              @default(false)
+  // Capability keys (see Permission in src/common/access/designations.ts).
+  permissions   String[]             @default([])
+
+  users            User[]
+  approvalRequests ApprovalRequest[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([organizationId, code])
+  @@unique([organizationId, level])
+  @@map("designations")
+}
+
+model Region {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  name        String
+  isActive    Boolean @default(true)
+  createdById String?
+
+  segments Segment[]
+  users    User[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([organizationId, name])
+  @@map("regions")
+}
+
+/// A subdivision of a region, headed by a Segment Sales Head.
+model Segment {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  regionId String
+  region   Region @relation(fields: [regionId], references: [id])
+
+  name        String
+  isActive    Boolean @default(true)
+  createdById String?
+
+  users User[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([regionId, name])
+  @@index([organizationId])
+  @@map("segments")
+}
+
+/// Closure table of the reporting tree: one row for every (senior, junior)
+/// pair at any distance, plus (user, user) at depth 0. Rebuilt for the whole
+/// organization whenever a reporting line changes (HierarchyService.rebuild).
+model UserHierarchy {
+  ancestorId String
+  ancestor   User   @relation("HierarchyAncestor", fields: [ancestorId], references: [id], onDelete: Cascade)
+
+  descendantId String
+  descendant   User   @relation("HierarchyDescendant", fields: [descendantId], references: [id], onDelete: Cascade)
+
+  depth Int
+
+  @@id([ancestorId, descendantId])
+  @@index([descendantId])
+  @@map("user_hierarchy")
+}
+
+/// A change that needs a senior's yes: a designation change (RSH, then a
+/// Director or the MD) or a lead takeover (RSH).
+model ApprovalRequest {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  type   ApprovalType
+  status ApprovalStatus @default(PENDING)
+
+  requestedById String
+  requestedBy   User   @relation("ApprovalRequester", fields: [requestedById], references: [id])
+
+  // The person whose designation changes, or who currently holds the lead.
+  subjectUserId String?
+  subjectUser   User?   @relation("ApprovalSubject", fields: [subjectUserId], references: [id])
+
+  // DESIGNATION_CHANGE: the designation asked for.
+  toDesignationId String?
+  toDesignation   Designation? @relation(fields: [toDesignationId], references: [id])
+
+  // LEAD_TAKEOVER: the lead being taken over (by requestedBy).
+  leadId String?
+  lead   Lead?   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  reason         String?
+  // Extra detail (from-designation, lead number …) kept for the record.
+  payload        Json?
+  // DESIGNATION_CHANGE: the subject's performance when the request was raised.
+  reportSnapshot Json?
+
+  currentStep Int            @default(1)
+  steps       ApprovalStep[]
+
+  decidedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([organizationId, status])
+  @@index([requestedById])
+  @@index([subjectUserId])
+  @@index([leadId])
+  @@map("approval_requests")
+}
+
+/// One step of an approval. Its approver is resolved when the step opens,
+/// following the vacancy rule: if the designation that should approve is
+/// missing in the chain, the next senior present gets it (and
+/// routedBecauseMissing says which designation was missing).
+model ApprovalStep {
+  id        String          @id @default(uuid())
+  requestId String
+  request   ApprovalRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+
+  stepNo Int
+
+  // Step 2 of a designation change can be decided by any Director above the
+  // subject or the MD — approverId is who it was sent to; decidedById who
+  // actually decided.
+  approverId String?
+  approver   User?   @relation("ApprovalApprover", fields: [approverId], references: [id])
+
+  // Designation codes that may decide this step (e.g. ["DIRECTOR","MD"]).
+  approverDesignations String[] @default([])
+  routedBecauseMissing String?
+
+  decision    ApprovalDecision?
+  decidedById String?
+  comment     String?
+  decidedAt   DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@unique([requestId, stepNo])
+  @@index([approverId])
+  @@map("approval_steps")
+}
+
+/// Someone from outside the owner's team helping on a lead. They can see and
+/// work on it and are shown on it in reports, but get no conversion credit.
+model LeadCollaborator {
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  userId String
+  user   User   @relation("LeadCollaboratorUser", fields: [userId], references: [id])
+
+  addedById String
+  addedBy   User   @relation("LeadCollaboratorAddedBy", fields: [addedById], references: [id])
+
+  note      String?
+  createdAt DateTime @default(now())
+
+  @@id([leadId, userId])
+  @@index([userId])
+  @@map("lead_collaborators")
 }
 
 model UserAuditLog {
@@ -739,6 +1008,16 @@ model Lead {
   // lead (which bump updatedAt) don't move its sale into another month.
   convertedAt DateTime?
 
+  // Who had the lead, and where they sat in the hierarchy, at the moment it
+  // was converted. Team/region reports count conversions by these, so moving
+  // the owner to another team later never moves their past sales with them.
+  // Cleared if the lead leaves CONVERTED.
+  convertedById      String?
+  convertedRegionId  String?
+  convertedSegmentId String?
+  // The owner and every senior above them at conversion time.
+  convertedChainIds  String[] @default([])
+
   assignedToId String?
   assignedTo   User?     @relation("LeadAssignee", fields: [assignedToId], references: [id])
   assignedAt   DateTime?
@@ -808,6 +1087,8 @@ model Lead {
   siteVisits          LeadSiteVisit[]
   handovers           LeadHandover[]
   interestedProjects  LeadInterestedProject[]
+  collaborators       LeadCollaborator[]
+  approvalRequests    ApprovalRequest[]
   targetProgress      TargetProgressEntryLead[]
 
   createdAt DateTime @default(now())

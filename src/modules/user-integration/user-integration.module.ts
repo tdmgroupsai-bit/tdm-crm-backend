@@ -12,6 +12,7 @@ import { OrganizationsService } from './SuperAdmin/services/organizations.servic
 import { JwtStrategy } from './SuperAdmin/services/jwt.strategy';
 import { OrgSpecificAdminModule } from './org_specific_admin/org-specific-admin.module';
 import { ManagerModule } from './Manager/manager.module';
+import { PeopleModule } from '../people/people.module';
 
 
 
@@ -28,7 +29,9 @@ import { ManagerModule } from './Manager/manager.module';
       
     }),
     OrgSpecificAdminModule,
-      ManagerModule
+    ManagerModule,
+    // The old /users endpoints are wrappers over adding / deactivating people.
+    PeopleModule,
   ],
   controllers: [AuthController, PersonalAccessTokensController, UsersController, OrganizationsController],
   providers: [AuthService, UsersService, OrganizationsService, JwtStrategy],

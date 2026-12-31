@@ -1,37 +1,66 @@
 import { Prisma, UserRole } from '@prisma/client';
 import { AuthenticatedUser } from '../decorators/current-user.decorator';
 
-/** Roles that only ever see the leads assigned to them. */
+/** Roles that only ever see the leads assigned to them (legacy rule, for actors without an access profile). */
 export const INDIVIDUAL_CONTRIBUTOR_ROLES: UserRole[] = [UserRole.AGENT, UserRole.PRESALES, UserRole.POSTSALES];
 
 /**
- * A Manager's leads: those assigned to them, or to one of their direct
- * reports. Nothing else — not other Managers' teams, and not unassigned
- * leads (those are the Admin's to hand out).
+ * Legacy Manager scope: leads assigned to them or to one of their direct
+ * reports. Only used for actors without an access profile; signed-in users
+ * get `teamLeadWhere`, which covers their whole subtree.
  */
 export function managerLeadScope(managerId: string): Prisma.LeadWhereInput {
   return { OR: [{ assignedToId: managerId }, { assignedTo: { managerId } }] };
 }
 
 /**
- * Which of the org's leads the actor may see: Admins/Super Admins see all of
- * them, Managers see their own and their team's, everyone else sees only
- * their own. Combine with the `organizationId` filter — this doesn't set it.
+ * Leads held by anyone in the actor's team (the actor and everyone below
+ * them, at any depth) — no filter for org-wide actors (MD, system admin).
+ * Doesn't include leads the actor only collaborates on.
  */
-export function leadVisibilityWhere(actor: AuthenticatedUser): Prisma.LeadWhereInput {
+export function teamLeadWhere(actor: AuthenticatedUser): Prisma.LeadWhereInput {
+  if (actor.access) {
+    return actor.access.orgWide ? {} : { assignedToId: { in: actor.access.teamUserIds } };
+  }
   if (actor.role === UserRole.MANAGER) return managerLeadScope(actor.userId);
   if (INDIVIDUAL_CONTRIBUTOR_ROLES.includes(actor.role)) return { assignedToId: actor.userId };
   return {};
 }
 
 /**
+ * Which of the org's leads the actor may see and work on: everything for
+ * org-wide actors; otherwise the leads held by their team plus the leads they
+ * were added to as a collaborator. Combine with the `organizationId` filter —
+ * this doesn't set it.
+ */
+export function leadVisibilityWhere(actor: AuthenticatedUser): Prisma.LeadWhereInput {
+  if (actor.access) {
+    if (actor.access.orgWide) return {};
+    return {
+      OR: [{ assignedToId: { in: actor.access.teamUserIds } }, { collaborators: { some: { userId: actor.userId } } }],
+    };
+  }
+  return teamLeadWhere(actor);
+}
+
+/**
  * Whether the actor can work on this lead (not just view it) — the same rule
- * as `leadVisibilityWhere`, checked on a lead already loaded.
+ * as `leadVisibilityWhere`, checked on a lead already loaded. Pass the lead's
+ * collaborators when they're loaded so collaborators count too.
  */
 export function hasFullLeadAccess(
   actor: AuthenticatedUser,
-  lead: { assignedToId: string | null; assignedTo?: { managerId: string | null } | null },
+  lead: {
+    assignedToId: string | null;
+    assignedTo?: { managerId: string | null } | null;
+    collaborators?: { userId: string }[];
+  },
 ): boolean {
+  if (actor.access) {
+    if (actor.access.orgWide) return true;
+    if (lead.assignedToId && actor.access.teamUserIds.includes(lead.assignedToId)) return true;
+    return !!lead.collaborators?.some((c) => c.userId === actor.userId);
+  }
   if (actor.role === UserRole.MANAGER) {
     return lead.assignedToId === actor.userId || lead.assignedTo?.managerId === actor.userId;
   }

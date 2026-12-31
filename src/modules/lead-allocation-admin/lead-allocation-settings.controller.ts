@@ -9,10 +9,8 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
-import { RolesGuard } from '../../common/guards/roles.guard';
-import { Roles } from '../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../common/access/require-permission.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { LeadAllocationSettingsService } from './lead-allocation-settings.service';
 import { UpdateLeadAllocationSettingsDto } from './dto/update-lead-allocation-settings.dto';
@@ -21,12 +19,12 @@ import { AssignProjectPresalesDto } from './dto/assign-project-presales.dto';
 
 @ApiTags('lead-allocation-settings')
 @Controller('lead-allocation')
-@UseGuards(JwtAuthGuard, RolesGuard)
+@UseGuards(JwtAuthGuard)
 export class LeadAllocationSettingsController {
   constructor(private readonly settingsService: LeadAllocationSettingsService) {}
 
   @Get('settings')
-  @Roles(UserRole.ADMIN)
+  @RequirePermission('settings.manage')
   @ApiBearerAuth('access-token')
   @ApiOperation({ summary: "Get the organization's current lead allocation mode and AutoPilot status" })
   getSettings(@CurrentUser() user: AuthenticatedUser) {
@@ -34,7 +32,7 @@ export class LeadAllocationSettingsController {
   }
 
   @Patch('settings')
-  @Roles(UserRole.ADMIN)
+  @RequirePermission('settings.manage')
   @ApiBearerAuth('access-token')
   @ApiOperation({ summary: 'Switch between ORG_WIDE and PROJECT_WISE allocation' })
   updateSettings(
@@ -45,7 +43,7 @@ export class LeadAllocationSettingsController {
   }
 
   @Patch('autopilot')
-  @Roles(UserRole.ADMIN)
+  @RequirePermission('settings.manage')
   @ApiBearerAuth('access-token')
   @ApiOperation({
     summary:
@@ -59,11 +57,11 @@ export class LeadAllocationSettingsController {
   }
 
   @Patch('lost-lead-reallocation')
-  @Roles(UserRole.ADMIN)
+  @RequirePermission('settings.manage')
   @ApiBearerAuth('access-token')
   @ApiOperation({
     summary:
-      'Toggle lost-lead reallocation: when on, a lead is instantly reassigned to a different team member the moment it is marked LOST; when off (default), Admins/Managers shuffle lost leads manually',
+      'Toggle lost-lead reallocation: when on, a lead is instantly reassigned to a different team member the moment it is marked LOST; when off (default), people who can reassign leads shuffle lost leads manually',
   })
   updateLostLeadReallocation(
     @CurrentUser() user: AuthenticatedUser,
@@ -73,11 +71,11 @@ export class LeadAllocationSettingsController {
   }
 
   @Patch('platform-project-routing')
-  @Roles(UserRole.ADMIN)
+  @RequirePermission('settings.manage')
   @ApiBearerAuth('access-token')
   @ApiOperation({
     summary:
-      "Toggle project-wise routing for portal/ad-platform leads: when on, a lead that names a project (its name or one of its keywords) rotates among that project's Managers; when off (default), platform leads rotate across every Manager",
+      "Toggle project-wise routing for portal/ad-platform leads: when on, a lead that names a project (its name or one of its keywords) rotates among that project's team; when off (default), platform leads rotate across everyone who receives leads",
   })
   updatePlatformProjectRouting(
     @CurrentUser() user: AuthenticatedUser,
@@ -87,9 +85,9 @@ export class LeadAllocationSettingsController {
   }
 
   @Post('projects/:projectId/presales')
-  @Roles(UserRole.ADMIN, UserRole.MANAGER)
+  @RequirePermission('projects.manage', 'settings.manage')
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: 'Assign a PRESALES user to a project (for PROJECT_WISE allocation)' })
+  @ApiOperation({ summary: "Add someone who receives leads to a project's team (for PROJECT_WISE allocation)" })
   assignProjectPresales(
     @CurrentUser() user: AuthenticatedUser,
     @Param('projectId') projectId: string,
@@ -104,9 +102,9 @@ export class LeadAllocationSettingsController {
   }
 
   @Get('projects/:projectId/presales')
-  @Roles(UserRole.ADMIN, UserRole.MANAGER)
+  @RequirePermission('projects.manage', 'settings.manage')
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: 'List PRESALES users assigned to a project' })
+  @ApiOperation({ summary: "List the people on a project's team who receive leads (added here)" })
   getProjectPresales(
     @CurrentUser() user: AuthenticatedUser,
     @Param('projectId') projectId: string,
@@ -115,9 +113,9 @@ export class LeadAllocationSettingsController {
   }
 
   @Delete('projects/:projectId/presales/:presalesId')
-  @Roles(UserRole.ADMIN, UserRole.MANAGER)
+  @RequirePermission('projects.manage', 'settings.manage')
   @ApiBearerAuth('access-token')
-  @ApiOperation({ summary: 'Remove a PRESALES user from a project' })
+  @ApiOperation({ summary: "Remove someone from a project's team" })
   removeProjectPresales(
     @CurrentUser() user: AuthenticatedUser,
     @Param('projectId') projectId: string,

@@ -14,6 +14,8 @@ import {
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
 import { leadVisibilityWhere } from '../../../common/utils/lead-scope.util';
+import { hasPermission } from '../../../common/access/access.util';
+import { HIERARCHY_MEMBERS_WHERE, oversees, teamMembersWhere } from '../utils/team-scope.util';
 import { businessDateOnly, businessDaysBetween } from '../../../common/utils/business-date.util';
 import { AddTargetProgressDto, WarnTargetDto } from '../dto/add-target-progress.dto';
 import { SetTargetDto, UpdateTargetDto } from '../dto/set-target.dto';
@@ -35,10 +37,11 @@ import {
   toDateKey,
 } from '../constants/target.constants';
 
-/** Roles a target can be set for — everyone who sells, not the Admins who run the org. */
-export const TARGETABLE_ROLES: UserRole[] = [UserRole.MANAGER, UserRole.PRESALES, UserRole.POSTSALES, UserRole.AGENT];
-
-const ADMIN_ROLES: UserRole[] = [UserRole.ADMIN, UserRole.SUPER_ADMIN];
+/**
+ * Who a target can be set for: everyone in the sales hierarchy (Director down
+ * to SE) — not the MD, system admins or Super Admins who run the org.
+ */
+const TARGETABLE_WHERE: Prisma.UserWhereInput = HIERARCHY_MEMBERS_WHERE;
 
 export const TARGET_INCLUDE = {
   user: { select: { id: true, firstName: true, lastName: true, role: true, managerId: true, isActive: true, isDeleted: true } },
@@ -97,8 +100,9 @@ export class TargetsService {
 
   /**
    * Sets one target, or changes its value if the same person already has a
-   * target of that type for exactly that period. A Manager sets targets for
-   * their direct reports; an Admin for any Manager or sales executive.
+   * target of that type for exactly that period. Needs `targets.set`, and the
+   * person must be below the caller in the reporting tree (anyone in the
+   * hierarchy for the MD / a system admin).
    */
   async setTarget(actor: AuthenticatedUser, dto: SetTargetDto): Promise<TargetProgress> {
     const employee = await this.assertCanManageEmployee(actor, dto.userId);
@@ -162,9 +166,9 @@ export class TargetsService {
   }
 
   /**
-   * Everyone the caller sets targets for (a Manager's direct reports, or every
-   * active Manager and sales executive for an Admin) and their targets that
-   * overlap the date range.
+   * Everyone below the caller at any depth (the whole hierarchy for the MD / a
+   * system admin) and their targets that overlap the date range — so a
+   * senior's rollup covers their entire team, not just direct reports.
    */
   async listTeam(actor: AuthenticatedUser, from?: string, to?: string) {
     const range = parseTargetRange(from, to);
@@ -177,7 +181,15 @@ export class TargetsService {
     return {
       from: toDateKey(range.from),
       to: toDateKey(range.to),
-      members: members.map((m) => ({ userId: m.id, fullName: fullName(m), role: m.role })),
+      members: members.map((m) => ({
+        userId: m.id,
+        fullName: fullName(m),
+        role: m.role,
+        managerId: m.managerId,
+        designationCode: m.designation?.code ?? null,
+        designationName: m.designation?.name ?? null,
+        level: m.designation?.level ?? null,
+      })),
       targets: await Promise.all(targets.map((t) => this.progressFor(t))),
     };
   }
@@ -215,7 +227,9 @@ export class TargetsService {
    */
   async getDetail(actor: AuthenticatedUser, targetId: string) {
     const target = await this.findTarget(actor, targetId);
-    if (target.userId !== actor.userId) await this.assertCanManageEmployee(actor, target.userId);
+    if (target.userId !== actor.userId && !oversees(actor, target.user)) {
+      throw new NotFoundException('Target not found');
+    }
 
     const days = await this.countDays(target);
     const last = lastCountedDay(target);
@@ -338,8 +352,9 @@ export class TargetsService {
   }
 
   /**
-   * Tells the employee, whoever set the target and every Admin in the org
-   * that a target is falling behind (half-way) or was missed (period over).
+   * Tells the employee, whoever set the target, their direct manager and the
+   * MD / system admins that a target is falling behind (half-way) or was
+   * missed (period over).
    */
   async sendAlert(kind: 'BEHIND' | 'MISSED', target: TargetWithPeople, progress: TargetProgress): Promise<void> {
     const admins = await this.prisma.user.findMany({
@@ -347,6 +362,7 @@ export class TargetsService {
       select: { id: true },
     });
     const others = new Set([target.setById, ...admins.map((a) => a.id)]);
+    if (target.user.managerId) others.add(target.user.managerId);
     others.delete(target.userId);
 
     const label = TARGET_METRIC_LABELS[target.metric].toLowerCase();
@@ -537,27 +553,36 @@ export class TargetsService {
   }
 
   private teamMembers(actor: AuthenticatedUser) {
-    const isAdmin = ADMIN_ROLES.includes(actor.role);
-    if (actor.role !== UserRole.MANAGER && !isAdmin) {
-      throw new ForbiddenException("Only Managers and Admins can view their team's targets");
+    if (!hasPermission(actor, 'targets.set') && !hasPermission(actor, 'reports.view')) {
+      throw new ForbiddenException("You don't have access to your team's targets");
     }
     return this.prisma.user.findMany({
       where: {
         organizationId: actor.organizationId,
         isActive: true,
         isDeleted: false,
-        ...(isAdmin ? { role: { in: TARGETABLE_ROLES } } : { managerId: actor.userId }),
+        AND: [teamMembersWhere(actor), TARGETABLE_WHERE],
       },
-      select: { id: true, firstName: true, lastName: true, role: true },
+      select: {
+        id: true,
+        firstName: true,
+        lastName: true,
+        role: true,
+        managerId: true,
+        designation: { select: { code: true, name: true, level: true } },
+      },
       orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }],
     });
   }
 
-  /** An Admin manages every Manager and sales executive; a Manager their direct reports. */
+  /**
+   * Setting, changing, deleting and warning about a target: `targets.set`, and
+   * the person strictly below the caller (anyone in the hierarchy for an
+   * org-wide caller). Never your own targets.
+   */
   private async assertCanManageEmployee(actor: AuthenticatedUser, employeeId: string) {
-    const isAdmin = ADMIN_ROLES.includes(actor.role);
-    if (actor.role !== UserRole.MANAGER && !isAdmin) {
-      throw new ForbiddenException('Only Managers and Admins can manage targets');
+    if (!hasPermission(actor, 'targets.set')) {
+      throw new ForbiddenException("You don't have permission to manage targets");
     }
 
     const employee = await this.prisma.user.findFirst({
@@ -566,14 +591,11 @@ export class TargetsService {
         organizationId: actor.organizationId,
         isActive: true,
         isDeleted: false,
-        role: { in: TARGETABLE_ROLES },
-        ...(isAdmin ? {} : { managerId: actor.userId }),
+        AND: [TARGETABLE_WHERE],
       },
     });
-    if (!employee) {
-      throw new NotFoundException(
-        isAdmin ? 'Employee not found in your organization' : 'Employee not found under your management',
-      );
+    if (!employee || !oversees(actor, employee)) {
+      throw new NotFoundException('Employee not found in your team');
     }
     return employee;
   }

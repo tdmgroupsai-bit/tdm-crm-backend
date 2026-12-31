@@ -4,6 +4,7 @@ import { ScheduleModule } from '@nestjs/schedule';
 import { PrismaModule } from './prisma/prisma.module';
 import { UserDeletionModule } from './common/services/user-deletion.module';
 import { AuthTokensModule } from './common/auth/auth-tokens.module';
+import { AccessModule } from './common/access/access.module';
 import { HealthModule } from './common/health/health.module';
 import { UserIntegrationModule } from './modules/user-integration/user-integration.module';
 import { LeadIngestionModule } from './modules/lead-ingestion/lead-ingestion.module';
@@ -16,6 +17,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
 import { MailModule } from './modules/mail/mail.module';
 import { VerificationModule } from './modules/verification/verification.module';
 import { CallTrackingModule } from './modules/call-tracking/call-tracking.module';
+import { PeopleModule } from './modules/people/people.module';
 
 @Module({
   imports: [
@@ -23,6 +25,7 @@ import { CallTrackingModule } from './modules/call-tracking/call-tracking.module
     ScheduleModule.forRoot(),
     PrismaModule,
     AuthTokensModule,
+    AccessModule,
     HealthModule,
     UserDeletionModule,
     MailModule,
@@ -36,6 +39,7 @@ import { CallTrackingModule } from './modules/call-tracking/call-tracking.module
     TasksModule,
     NotificationsModule,
     CallTrackingModule,
+    PeopleModule,
   ],
 })
 export class AppModule {}

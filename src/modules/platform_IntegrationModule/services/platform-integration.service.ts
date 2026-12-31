@@ -1,6 +1,6 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PlatformIntegration, Prisma, UserRole } from '@prisma/client/default.js';
+import { PlatformIntegration, Prisma } from '@prisma/client/default.js';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { CreatePlatformIntegrationDto } from '../dto/create-platform-integration.dto';
 import { UpdatePlatformIntegrationDto } from '../dto/update-platform-integration.dto';
@@ -24,11 +24,9 @@ export class PlatformIntegrationService {
 
   // The webhook URL embeds the webhook token, which on its own is enough to
   // post leads into the org — so it's a credential, same as the secret.
-  // Only Admin/Super Admin may see either; everyone else (Managers) gets the
-  // monitoring fields only.
-  private canSeeCredentials(role: UserRole): boolean {
-    return role === UserRole.ADMIN || role === UserRole.SUPER_ADMIN;
-  }
+  // Only people who manage settings (`settings.manage`: MD, Directors, system
+  // admins) may see either; everyone else gets the monitoring fields only.
+  // The controller decides and passes `canSeeCredentials`.
 
   private toResponse(integration: PlatformIntegration, includeSecret = false, includeCredentials = true) {
     const { webhookSecret, webhookToken, ...rest } = integration;
@@ -68,17 +66,17 @@ export class PlatformIntegrationService {
     return this.toResponse(integration, true);
   }
 
-  async findAllForOrg(organizationId: string, role: UserRole) {
+  async findAllForOrg(organizationId: string, canSeeCredentials: boolean) {
     const integrations = await this.prisma.platformIntegration.findMany({
       where: { organizationId },
       orderBy: { createdAt: 'desc' },
     });
-    return integrations.map((i) => this.toResponse(i, false, this.canSeeCredentials(role)));
+    return integrations.map((i) => this.toResponse(i, false, canSeeCredentials));
   }
 
-  async findOneForOrg(id: string, organizationId: string, role: UserRole) {
+  async findOneForOrg(id: string, organizationId: string, canSeeCredentials: boolean) {
     const integration = await this.findOrThrow(id, organizationId);
-    return this.toResponse(integration, false, this.canSeeCredentials(role));
+    return this.toResponse(integration, false, canSeeCredentials);
   }
 
   async revealSecret(id: string, organizationId: string) {
